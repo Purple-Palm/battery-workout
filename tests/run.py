@@ -13,7 +13,8 @@ PY = [sys.executable, "-B"]
 JOBS = [("window, icon: half " + n, PY + ["tests/test_tray.py", n]) for n in "12"]
 JOBS += [("terminal: half " + n, PY + ["tests/test_ui.py", n]) for n in "12"]
 JOBS += [(f"engine: share {i + 1} of 6", PY + ["tests/test_sim.py", f"{i}/6"]) for i in range(6)]
-JOBS += [("verdict", PY + ["tests/test_model.py"]), ("every screen", PY + ["lib/ui.py", "--self-test"])]
+JOBS += [("verdict", PY + ["tests/test_model.py"]), ("short histories", PY + ["tests/test_screens.py"])]
+JOBS += [("every screen", PY + ["lib/ui.py", "--self-test"])]
 
 
 def job(name, command):
@@ -22,7 +23,7 @@ def job(name, command):
     passed = len(re.findall("^PASS", r.stdout, re.M))
     print(
         "FAIL" if r.returncode else "ok  ",
-        f"{name}: {passed or 1} passed, {time.time() - start:.0f} s",
+        f"{name}: {passed or int(not r.returncode)} passed, {time.time() - start:.0f} s",
         flush=True,
     )
     if r.returncode:

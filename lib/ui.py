@@ -114,6 +114,13 @@ def wrap(text, w):
     return out
 
 
+def fit(text, w, rows):
+    """As many whole sentences as there is room for."""
+    while len(wrap(text, w)) > rows and ". " in text:
+        text = text[: text.rindex(". ") + 1]
+    return wrap(text, w)[:rows]
+
+
 def cut(text, w):
     return text if len(text) <= w else text[: max(0, w - 1)] + "…"
 
@@ -162,6 +169,7 @@ class Data:
         self.active = False
         self.busy = None
         self.error = ""
+        self.blind = ""  # why the battery cannot be read just now
         self.toast = None
         self.points = []
         self.rows = []
@@ -243,6 +251,7 @@ class Data:
         if fresh:
             self.live = d
             self.active = True
+            self.blind = ""
             self.add(d, d["phase"])
             if d.get("settings") and d["settings"] != self.settings:
                 self.settings = d["settings"]
@@ -260,7 +269,7 @@ class Data:
                     ["sudo", "-n", TOOL, "watch"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
                     text=True,
                 )
                 threading.Thread(target=self.follow, args=(self.watcher,), daemon=True).start()
@@ -298,14 +307,19 @@ class Data:
             self.version += 1
 
     def follow(self, w):
+        said = ""
         for line in w.stdout:
             try:
                 d = json.loads(line)
             except ValueError:
+                said = line.strip() or said
                 continue
+            self.blind = ""
             if not self.active:
                 self.live = dict(d, phase="idle")
                 self.add(d, "idle")
+        if w.wait():
+            self.blind = said or "Батарея не читается"
 
     def say(self, text, col=TEXT, seconds=5):
         self.toast = (text, col, time.time(), seconds)
@@ -335,7 +349,10 @@ class Data:
                 time.sleep(0.1)
             self.busy = None
             if done and not r.returncode:
-                self.say(*done)
+                late = (
+                    args[0] == "start" and not self.active
+                )  # started, but not a single reading has come yet
+                self.say(*(("Циклы пока не идут. Почему, видно в журнале", WARN) if late else done))
 
         threading.Thread(target=go, daemon=True).start()
         return True
@@ -557,6 +574,7 @@ class App:
             self.sel,
             self.d.busy,
             self.d.error,
+            self.d.blind,
             len(self.pending),
             fresh,
         )
@@ -687,8 +705,9 @@ class App:
             note = "циклы идут в фоне, окно можно закрыть" if on else "циклы стоят"
             dot = GOOD if on else MUTED
         room = c.w - 5 - len(note)
-        if self.d.error:
-            note = cut(self.d.error, c.w - x - 5)
+        wrong = self.d.error or L and self.d.blind
+        if wrong:
+            note = cut(wrong, c.w - x - 5)
             dot = BAD
             room = x
             keys = []
@@ -697,12 +716,12 @@ class App:
                 c.put(x, y, k, TEXT)
                 c.put(x + len(k) + 1, y, v, MUTED)
                 x += len(k) + len(v) + 4
-        if x + 2 < c.w - 5 - len(note) or self.d.error:
-            c.right(c.w - 3, y, note, BAD if self.d.error else DIM)
+        if x + 2 < c.w - 5 - len(note) or wrong:
+            c.right(c.w - 3, y, note, BAD if wrong else DIM)
             c.put(
                 c.w - 5 - len(note),
                 y,
-                "●" if on or self.d.error else "○",
+                "●" if on or wrong else "○",
                 lerp(dot, BG, 0.30 + 0.30 * math.sin(t * 2.4) if on and self.lively else 0),
             )
 
@@ -739,7 +758,9 @@ class App:
     def home(self, c, t):
         L = self.d.live
         if not L:
-            c.center(c.h // 2, self.d.error or "Читаю батарею…", DIM)
+            text = wrap(self.d.error or self.d.blind or "Читаю батарею…", 72)
+            for i, l in enumerate(text, c.h // 2 - len(text) // 2):
+                c.center(i, l, DIM)
             return
         low = c.h - 3
         chart = (
@@ -816,7 +837,6 @@ class App:
         if plan:
             a, b = f"осталось {clock(plan - since)}", f"из {about(plan)}"
         elif ph == "unplugged":
-            r = self.reserve()
             a, b = "жду зарядку", ""
         elif ph == "cooling":
             a, b = "жду, пока остынет", ""
@@ -866,11 +886,11 @@ class App:
                 ),
                 TEXT,
             )
-            for i, l in enumerate(wrap(text, R - x)[:2]):
+            for i, l in enumerate(fit(text, R - x, 2)):
                 c.put(x, y + 2 + i, l, DIM)
         else:
             c.put(x, y, "Циклы стоят", WHITE, bold=True)
-            for i, l in enumerate(wrap(text, w)[:3]):
+            for i, l in enumerate(fit(text, w, 3)):
                 c.put(x, y + 1 + i, l, DIM)
 
     def words(self, L):
@@ -1403,8 +1423,8 @@ class App:
         c.put(3, y, ic, col, bold=True)
         c.put(5, y, text, WHITE if key == "few" else col, bold=True)
         c.put(5, y + 1, cut(why, c.w - 8), DIM)
-        n = len(d.cycles) - 1
-        if d.cycles and len(text) < c.w - 45:
+        n = sum(q["n"] > 0 for q in d.cycles)  # number 0 was a measurement before the first cycle
+        if n and len(text) < c.w - 45:
             c.right(
                 c.w - 3, y, f"{n} {plural(n, 'цикл', 'цикла', 'циклов')} с {day(d.cycles[0]['at'])}", MUTED
             )
@@ -1596,7 +1616,7 @@ class App:
         self.sel = max(0, min(self.sel, len(cs) - 1))
         room = low - y - 1
         first = max(0, min(self.sel - room // 2, len(cs) - room))
-        best = max(q["mah"] for q in cs if q["whole"] or len(cs) == 1)
+        best = max(q["mah"] for q in [q for q in cs if q["whole"]] or cs)
         same = self.d.signs["mah"]["cycles"]
         side = c.w >= 118
         w = 64 if side else c.w - 6

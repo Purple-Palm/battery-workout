@@ -2,7 +2,7 @@
 are not touched. Needs python-pexpect.
 python3 test_ui.py [1|2]: one of the halves, they can run at the same time; without a number both."""
 
-import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, pexpect
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time, pexpect
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 half = sys.argv[1:]
@@ -63,6 +63,7 @@ settings)
         '"siren":0,"resume":1}}'
     ;;
 watch)
+    [ -e {d}/broken ] && echo "Не загружен модуль ядра" >&2 && exit 1
     while echo "{{\\"t\\": $(date +%s), \\"ac\\": 1, \\"cur\\": 0, \\"volt\\": 11900, \\"temp\\": 22," \\
         "\\"cells\\": [3940, 4096, 3870]}}"; do sleep 1; done
     ;;
@@ -115,6 +116,13 @@ def start():
 
 auto = d + "/home/.config/autostart/battery-workout.desktop"
 if half == ["1"]:
+    open(d + "/broken", "w").close()
+    p = start()
+    check("it says why the battery cannot be read", "Не загружен модуль ядра" in shown(3))
+    p.send("q")
+    p.expect(pexpect.EOF)
+    p.close()
+    os.remove(d + "/broken")
     p = start()
     t = shown(3.5)
     check(
@@ -267,6 +275,7 @@ else:
     p.send(" ")
     shown(0.8)
     check("space starts them", "start" in called())
+    check("... but it does not claim that they run when they do not", "Циклы пока не идут" in shown(9))
     p.close(force=False)
     time.sleep(0.3)
     check("closing the terminal ends the program", not p.isalive())

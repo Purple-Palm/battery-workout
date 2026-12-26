@@ -45,7 +45,7 @@ TAIL = 5.5
 def lines(path):
     out = []
     try:
-        with open(path) as f:
+        with open(path, errors="replace") as f:
             for line in f:
                 try:
                     out.append(json.loads(line))
@@ -85,7 +85,7 @@ def cycles(rows):
         if p == "discharge" and r.get("started") and r["mah"] > 0 and r["seconds"] > 30:
             r["before"] = FIX.get(r["at"], r["before"])
             cur = dict(
-                n=len(out),
+                n=max(r["cycle"], out[-1]["n"] + 1 if out else 0),  # as in the log, but never the same twice
                 run=run,
                 at=r["at"],
                 mah=r["mah"],
@@ -463,6 +463,9 @@ def main():
     d = sys.argv[1] if len(sys.argv) > 1 else LOG
     rows = lines(os.path.join(d, "phases.jsonl"))
     cs = cycles(rows)
+    if not cs:
+        print("Законченных разрядов ещё нет, разбирать нечего")
+        return
     signs = judge(cs)
     v3 = lambda c: "/".join(f"{v / 1000:.3f}" for v in c) if c else "-"
     print(

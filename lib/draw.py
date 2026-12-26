@@ -51,7 +51,6 @@ class Ramp:
             for i in range(self.N)
         ]
         self.main = p[0]
-        self.bright = p[1 % n]
 
     def __call__(self, x):
         return self.c[int(x * self.N) % self.N]
@@ -125,13 +124,6 @@ class Canvas:
         self.put(x, y, "▗" + "▄" * (w - 2) + "▖", col)
         self.fill(x, y + 1, w, h - 2, col)
         self.put(x, y + h - 1, "▝" + "▀" * (w - 2) + "▘", col)
-
-    def frame(self, x, y, w, h, col, bg=None):
-        self.put(x, y, "╭" + "─" * (w - 2) + "╮", col, bg)
-        self.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", col, bg)
-        for j in range(1, h - 1):
-            self.put(x, y + j, "│", col, bg)
-            self.put(x + w - 1, y + j, "│", col, bg)
 
     def badge(self, x, y, text, col, bg=None, k=0.24):
         """A pill; returns the column after it."""

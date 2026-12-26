@@ -1,6 +1,6 @@
 """The verdict on made-up batteries: it must see a real change and must not see one in noise."""
 
-import os, random, sys
+import contextlib, io, json, os, random, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/lib")
 sys.dont_write_bytecode = True
@@ -202,4 +202,22 @@ print("PASS" if ok else "FAIL", "minutes without the charger", {k: round(v, 1) f
 ok = model.reserve([], [], dict(L, phase="idle")) == (None, None)
 bad += not ok
 print("PASS" if ok else "FAIL", "no data, no estimate")
+log = [r for r in made(3) if r["phase"] == "discharge"]
+number = lambda *n: [c["n"] for c in model.cycles([dict(r, cycle=i) for r, i in zip(log, n)])]
+say(
+    "a cycle has the number the log gives it, and no number comes twice",
+    (number(1, 2, 3), number(0, 1, 2), number(4, 4, 5)) == ([1, 2, 3], [0, 1, 2], [4, 5, 6]),
+)
+with tempfile.TemporaryDirectory() as d:
+    with open(d + "/phases.jsonl", "wb") as f:
+        f.write(
+            b"\n".join(
+                [json.dumps(log[0]).encode(), '{"why": "больше'.encode()[:-1], json.dumps(log[1]).encode()]
+            )
+        )
+    say("a line cut in the middle of a letter costs only itself", len(model.lines(d + "/phases.jsonl")) == 2)
+    sys.argv = ["model.py", d + "/none"]
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        model.main()
+say("nothing is recorded, nothing is estimated", "ещё нет" in out.getvalue() and "мин" not in out.getvalue())
 sys.exit(bool(bad))
