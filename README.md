@@ -123,4 +123,6 @@ Battery Workout ничего не отправляет. Если в настро
 | `/var/log/battery-workout/` | журнал: `log.txt`, `phases.jsonl`, `curves.jsonl`, `samples.csv` |
 
 Настоящая батарея в проверках не используется, вместо неё работает имитация. Для проверки значка (`tests/test_tray.py`)
-требуется KDE Plasma, без неё эта часть пропускается. Снимки для этой страницы создаёт `python3 tests/pictures.py`.
+требуется KWin из KDE Plasma, без него эта часть пропускается. На GitHub проверки выполняются в чистом Arch Linux при
+каждой отправке в `dev` и `main`. Метка `stable`, по которой Purple Palm Dev Hub обновляет ноутбуки, переносится только на
+проверенную версию. Снимки для этой страницы создаёт `python3 tests/pictures.py`.

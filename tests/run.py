@@ -33,7 +33,7 @@ def job(name, command):
 if shutil.which("kwin_wayland"):
     JOBS += [("icon and window in KDE: half " + n, PY + ["tests/test_tray.py", n]) for n in "12"]
 else:
-    print("--   icon and window in KDE: not checked, KDE Plasma is not installed")
+    print("--   icon and window in KDE: not checked, KWin is not installed")
 if "install" in sys.argv:
     JOBS.append(("installer", ["tests/test_install.sh"]))
 with ThreadPoolExecutor(os.cpu_count()) as pool:

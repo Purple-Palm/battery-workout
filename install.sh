@@ -57,8 +57,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable -q battery-workout battery-normal-mode
 
 # UPower must not switch the laptop off because of the wrong percentage of a worn battery.
-if ! cmp -s share/upower.conf /etc/UPower/UPower.conf.d/50-battery-workout.conf; then
-    put share/upower.conf /etc/UPower/UPower.conf.d/50-battery-workout.conf
+upower=/etc/UPower/UPower.conf.d/50-battery-workout.conf
+if [[ $(<share/upower.conf) != "$(cat $upower 2>/dev/null)" ]]; then
+    put share/upower.conf $upower
     sudo systemctl try-restart upower || true
 fi
 

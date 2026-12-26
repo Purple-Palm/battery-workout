@@ -1,5 +1,5 @@
 """Checks the icon, the window and the notifications in an invisible KDE session of its own (own home, bus, screen and a fake
-tool): the desktop, the settings and the battery of the user are not touched. Needs KDE Plasma; test_ui.py does not.
+tool): the desktop, the settings and the battery of the user are not touched. Needs KWin of KDE Plasma; test_ui.py does not.
 python3 test_tray.py [1|2]: one of the halves; without a number both at the same time (about 30 s)."""
 
 import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -35,11 +35,13 @@ if "NEST" not in os.environ:  # outside: build the session and start this file i
             HOME=d + "/home",
             XDG_RUNTIME_DIR=d + "/rt",
             XDG_CURRENT_DESKTOP="KDE",
-            KDE_FULL_SESSION="true",
-            KDE_SESSION_VERSION="6",
             XDG_SESSION_TYPE="wayland",
             NEST=d,
         )
+        if os.path.exists("/usr/lib/qt6/plugins/platformthemes/KDEPlasmaPlatformTheme6.so"):
+            env.update(
+                KDE_FULL_SESSION="true", KDE_SESSION_VERSION="6"
+            )  # KWin alone would crash if it was told so
         kwin = (
             "kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --socket"
             " bw-test"

@@ -21,20 +21,19 @@ mkdir "$t"/{up,work,root}
 mount -t overlay overlay -o "lowerdir=/,upperdir=$t/up,workdir=$t/work" "$t/root"
 r=$t/root
 mount -t proc proc "$r/proc"
-mount -t sysfs -o ro sysfs "$r/sys"
+mount -t tmpfs tmpfs "$r/sys"
 mount --rbind /dev "$r/dev"
 mount -t tmpfs tmpfs "$r/tmp"
 mount -t tmpfs tmpfs "$r/run"
 chmod 1777 "$r/tmp"
 install -d -o "$BW_USER" "$r/run/user/$uid" "$r/tmp/home"
-cp -r "$project" "$r/tmp/project"
+cp -R "$project" "$r/tmp/project"
 chown -R "$BW_USER": "$r/tmp/project"
 
 # ── the battery: files with the same names ──
 mkdir -p "$r/proc/acpi" 2>/dev/null || true
 mount -t tmpfs tmpfs "$r/proc/acpi"
-mount -t tmpfs tmpfs "$r/sys/kernel/debug"
-mkdir -p "$r/sys/kernel/debug/ec/ec0"
+mkdir -p "$r"/sys/{class/dmi/id,kernel/debug/ec/ec0}
 touch "$r/proc/acpi/call"
 python3 - "$r/sys/kernel/debug/ec/ec0/io" <<'PY'
 import sys
@@ -44,10 +43,9 @@ for at, v in ((0xC6, 11900), (0xE3, 3950), (0xE5, 4100), (0xE7, 3850)):
 b[0xA3], b[0xD7] = 0x80, 24
 open(sys.argv[1], "wb").write(b)
 PY
-echo HP >"$t/vendor"
-echo 8332 >"$t/board"
-mount --bind "$t/vendor" "$r/sys/class/dmi/id/sys_vendor"
-mount --bind "$t/board" "$r/sys/class/dmi/id/board_name"
+laptop() { echo "$1" >"$r/sys/class/dmi/id/board_name"; }
+echo HP >"$r/sys/class/dmi/id/sys_vendor"
+laptop 8332
 
 # ── commands that would reach outside are written down; sudo asks for a password, as it does on most machines ──
 mv "$r/usr/bin/systemctl" "$r/usr/bin/systemctl.real"
@@ -57,9 +55,10 @@ echo "systemctl $*" >>/run/calls
 case " $* " in *" is-active "*) exit 3 ;; esac
 SYSTEMD_OFFLINE=1 exec /usr/bin/systemctl.real "$@" 2>/dev/null
 SH
-rm "$r/usr/bin/modprobe"
+rm "$r"/usr/bin/{modprobe,modinfo}
 printf '#!/bin/sh\necho "modprobe $*" >>/run/calls\n' >"$r/usr/bin/modprobe"
-chmod 755 "$r/usr/bin/systemctl" "$r/usr/bin/modprobe"
+printf '#!/bin/sh\n' >"$r/usr/bin/modinfo" # the kernel modules are there
+chmod 755 "$r"/usr/bin/{systemctl,modprobe,modinfo}
 rm -f "$r"/etc/sudoers.d/*
 echo "$BW_USER ALL=(ALL) ALL" >"$r/etc/sudoers.d/test"
 mkdir "$r/tmp/bin"
@@ -108,11 +107,11 @@ files >"$t/f0"
 gone >"$t/g0"
 folders >"$t/d0"
 
-echo 1234 >"$t/board"
+laptop 1234
 say "refuses another laptop" refuses "не поддерживается" user /tmp/project/install.sh
 files >"$t/f1"
 say "… and has changed nothing" same f0 f1
-echo 8332 >"$t/board"
+laptop 8332
 
 say "installs" quiet user /tmp/project/install.sh
 files >"$t/f2"
