@@ -5,13 +5,12 @@ python3 tests/run.py            everything but the installer
 python3 tests/run.py install    the installer and the uninstaller too, in a copy of the system in memory (asks sudo)
 """
 
-import os, re, subprocess, sys, time
+import os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = [sys.executable, "-B"]
-JOBS = [("window, icon: half " + n, PY + ["tests/test_tray.py", n]) for n in "12"]
-JOBS += [("terminal: half " + n, PY + ["tests/test_ui.py", n]) for n in "12"]
+JOBS = [("window: half " + n, PY + ["tests/test_ui.py", n]) for n in "12"]
 JOBS += [(f"engine: share {i + 1} of 6", PY + ["tests/test_sim.py", f"{i}/6"]) for i in range(6)]
 JOBS += [("verdict", PY + ["tests/test_model.py"]), ("short histories", PY + ["tests/test_screens.py"])]
 JOBS += [("every screen", PY + ["lib/ui.py", "--self-test"])]
@@ -31,6 +30,10 @@ def job(name, command):
     return not r.returncode
 
 
+if shutil.which("kwin_wayland"):
+    JOBS += [("icon and window in KDE: half " + n, PY + ["tests/test_tray.py", n]) for n in "12"]
+else:
+    print("--   icon and window in KDE: not checked, KDE Plasma is not installed")
 if "install" in sys.argv:
     JOBS.append(("installer", ["tests/test_install.sh"]))
 with ThreadPoolExecutor(os.cpu_count()) as pool:

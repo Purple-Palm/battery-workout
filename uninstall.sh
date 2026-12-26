@@ -41,19 +41,19 @@ main() { # read as a whole before it starts: it removes its own installed copy
         /etc/systemd/system/battery-workout.service /etc/systemd/system/battery-normal-mode.service \
         /etc/modules-load.d/battery-workout.conf /etc/sudoers.d/zz-battery-workout \
         /etc/UPower/UPower.conf.d/50-battery-workout.conf \
-        $SHARE/applications/battery-workout.desktop $SHARE/color-schemes/BatteryWorkout.colors \
-        $SHARE/konsole/BatteryWorkout.profile $SHARE/konsole/BatteryWorkout.colorscheme \
+        $SHARE/applications/battery-workout.desktop \
         $SHARE/icons/hicolor/scalable/apps/batteryworkout.svg $SHARE/icons/hicolor/256x256/apps/batteryworkout.png \
-        $SHARE/locale/en@batteryworkout/LC_MESSAGES/konsole.mo
+        $SHARE/konsole/BatteryWorkout.{profile,colorscheme} $SHARE/color-schemes/BatteryWorkout.colors \
+        $SHARE/locale/en@batteryworkout/LC_MESSAGES/konsole.mo # the last two lines: version 1
     sudo rm -rf /usr/local/lib/battery-workout /run/battery-workout
     sudo systemctl daemon-reload
     sudo systemctl reset-failed battery-workout battery-normal-mode 2>/dev/null || true
     sudo systemctl try-restart upower || true
-    rm -rf ~/.cache/battery-workout
+    rm -rf ~/.cache/battery-workout # version 1 too
     rm -f ~/.config/autostart/battery-workout.desktop "${XDG_RUNTIME_DIR:-/tmp}/battery-workout-visible"
     cd $SHARE # folders the installer may have made, if nobody else uses them
-    sudo rmdir -p --ignore-fail-on-non-empty applications color-schemes konsole icons/hicolor/scalable/apps \
-        icons/hicolor/256x256/apps locale/en@batteryworkout/LC_MESSAGES 2>/dev/null || true
+    sudo rmdir -p --ignore-fail-on-non-empty applications icons/hicolor/scalable/apps icons/hicolor/256x256/apps \
+        konsole color-schemes locale/en@batteryworkout/LC_MESSAGES 2>/dev/null || true
     kbuildsycoca6 &>/dev/null || true
 
     # ── what it has written ──
@@ -66,7 +66,7 @@ main() { # read as a whole before it starts: it removes its own installed copy
         echo "Battery Workout удалён. Восстановлен обычный режим батареи."
         echo "Сохранены журнал (/var/log/battery-workout) и настройки (/etc/battery-workout.json, ~/.config/battery-workout.json)."
     fi
-    echo "Пакеты сохранены, они могут использоваться другими программами: konsole python-pyqt6 qt6-svg libnotify acpi_call."
+    echo "Пакеты сохранены, они могут использоваться другими программами: python-pyqt6 qt6-svg ttf-hack acpi_call."
 }
 
 main "$@"

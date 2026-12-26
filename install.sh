@@ -24,7 +24,7 @@ command -v python3 >/dev/null || sudo pacman -S --needed --noconfirm python
 python3 -I bin/battery-workout check || exit 1
 
 # ── packages ──
-packages=(python-pyqt6 qt6-svg konsole libnotify)
+packages=(python-pyqt6 qt6-svg ttf-hack)
 if ! modinfo acpi_call &>/dev/null; then
     case $(uname -r) in
     *-arch*) packages+=(acpi_call) ;;
@@ -37,7 +37,11 @@ if ((${#missing[@]})); then
     sudo pacman -S --needed --noconfirm "${missing[@]}" ||
         die "Не удалось установить пакеты. Обновите систему (sudo pacman -Syu) и запустите установщик повторно."
 fi
-python3 -B lib/ui.py --self-test >/dev/null || die "Самопроверка программы завершилась с ошибкой. Установка отменена."
+picture=$(mktemp -d)
+trap 'rm -r "$picture"' EXIT
+python3 -B lib/ui.py --self-test >/dev/null &&
+    python3 -B lib/tray.py --icon share/batteryworkout.svg "$picture/batteryworkout.png" ||
+    die "Самопроверка программы завершилась с ошибкой. Установка отменена."
 
 # ── kernel modules: ec_sys reads the battery controller, acpi_call talks to the firmware ──
 sudo modprobe -a ec_sys acpi_call ||
@@ -46,7 +50,7 @@ put share/modules.conf /etc/modules-load.d/battery-workout.conf
 
 # ── the program ──
 sudo install -Dm755 -t /usr/local/bin bin/battery-workout bin/battery-workout-app
-put -t $LIB lib/model.py lib/draw.py lib/ui.py lib/tray.py
+put -t $LIB lib/{model,draw,charts,ui,window,tray}.py
 sudo install -Dm755 -t $LIB uninstall.sh
 put -t /etc/systemd/system share/systemd/battery-workout.service share/systemd/battery-normal-mode.service
 sudo systemctl daemon-reload
@@ -69,18 +73,12 @@ if ! sudo -kn true 2>/dev/null; then
     rm "$rule"
 fi
 
-# ── the window: menu entry, icon, colours, title ──
+# ── the menu entry and its picture ──
 put -t $SHARE/applications share/battery-workout.desktop
-put -t $SHARE/konsole share/konsole/BatteryWorkout.profile share/konsole/BatteryWorkout.colorscheme
-put -t $SHARE/color-schemes share/color-schemes/BatteryWorkout.colors
-put share/locale/konsole.mo $SHARE/locale/en@batteryworkout/LC_MESSAGES/konsole.mo
 put -t $ICONS/scalable/apps share/batteryworkout.svg
-picture=$(mktemp -d)
-python3 -B lib/tray.py --icon share/batteryworkout.svg "$picture/batteryworkout.png"
 put -t $ICONS/256x256/apps "$picture/batteryworkout.png"
-rm -r "$picture"
 sudo touch $ICONS
-kbuildsycoca6 &>/dev/null || true
+kbuildsycoca6 &>/dev/null || true # KDE; the other desktops look by themselves
 
 # ── an icon that is already running gives way to the new one, together with its window if that was open ──
 running() { busctl --user status $APP &>/dev/null; }
@@ -92,8 +90,22 @@ if running; then
         running || break
         sleep .2
     done
-    systemd-run --user --quiet --collect battery-workout-app $window
+    screen=() # not every desktop tells systemd which one it is
+    for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP; do
+        [[ -z ${!name-} ]] || screen+=("--setenv=$name")
+    done
+    systemd-run --user --quiet --collect "${screen[@]}" battery-workout-app $window
+fi
+
+# ── version 1 had its window in Konsole: what only that needed goes ──
+if [[ -e $SHARE/konsole/BatteryWorkout.profile ]]; then
+    sudo rm -f $SHARE/konsole/BatteryWorkout.{profile,colorscheme} $SHARE/color-schemes/BatteryWorkout.colors \
+        $SHARE/locale/en@batteryworkout/LC_MESSAGES/konsole.mo
+    (cd $SHARE && sudo rmdir -p --ignore-fail-on-non-empty konsole color-schemes \
+        locale/en@batteryworkout/LC_MESSAGES 2>/dev/null) || true
+    rm -rf ~/.cache/battery-workout
 fi
 
 battery-workout status
-echo "Установка завершена. Battery Workout добавлен в меню приложений. Удаление: $LIB/uninstall.sh"
+echo "Установка завершена. Battery Workout добавлен в меню приложений, команда: battery-workout-app."
+echo "Удаление: $LIB/uninstall.sh"

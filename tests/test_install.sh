@@ -124,12 +124,25 @@ say "the unit files are sound" quiet chroot "$r" systemd-analyze verify --man=no
 say "sudo still wants a password" refuses "password" user sudo -n true
 say "… but not for this program" quiet user sudo -n /usr/local/bin/battery-workout status
 say "the installed copy is the one from the project" test -z "$(for f in bin/battery-workout bin/battery-workout-app; do
-    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in model draw ui tray; do
+    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in model draw charts ui window tray; do
     cmp "$r/tmp/project/lib/$f.py" "$r/usr/local/lib/battery-workout/$f.py" 2>&1; done)"
 say "the analysis finds its other half" quiet user battery-workout analyse
 say "installs over itself" quiet user /tmp/project/install.sh
 files >"$t/f3"
 say "… and adds nothing" same f2 f3
+
+# ── version 1 had its window in Konsole ──
+folders >"$t/d3"
+s=$r/usr/local/share
+mkdir -p "$s"/{konsole,color-schemes,locale/en@batteryworkout/LC_MESSAGES}
+touch "$s"/konsole/BatteryWorkout.{profile,colorscheme} "$s/color-schemes/BatteryWorkout.colors" \
+    "$s/locale/en@batteryworkout/LC_MESSAGES/konsole.mo"
+user sh -c 'mkdir -p .cache/battery-workout/konsole; touch .cache/battery-workout/konsole/konsolerc'
+say "installs over version 1" quiet user /tmp/project/install.sh
+files >"$t/f3"
+folders >"$t/d4"
+say "… and takes away what that needed for Konsole" same f2 f3
+say "… with its folders" same d3 d4
 
 # ── some use, then away with it ──
 mkdir -p "$r"/var/{log,lib}/battery-workout "$r/run/battery-workout"

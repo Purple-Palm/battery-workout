@@ -1166,7 +1166,7 @@ def main():
         print(json.dumps(w.discharge(max_s=s, step=0.5), ensure_ascii=False))
         return
     if cmd == "run":
-        # on battery KDE would suspend an idle laptop; ends together with this program
+        # on battery the desktop would suspend an idle laptop; ends together with this program
         inhibit = subprocess.Popen([
             "systemd-inhibit",
             "--what=sleep:idle:handle-lid-switch",

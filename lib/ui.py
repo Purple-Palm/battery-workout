@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""battery-workout-ui: the window of Battery Workout, drawn in the terminal in the colours of Arch Update (by Cactus).
+"""The screens of Battery Workout (by Cactus): tray.py shows them in a window.
 
-It only shows what the service records and calls `battery-workout start | stop | set`. The cycles run in the background
-and do not notice whether this window is open, hidden in the tray or closed.
-    ui.py                normal use (battery-workout-app opens it in its own Konsole; any other terminal will do too)
-    ui.py --self-test    draws every screen off-screen in many sizes; --text N [W H] prints screen N
+They only show what the service records and call `battery-workout start | stop | set`. The cycles run in the background and
+do not notice whether the window is open, hidden in the tray or closed.
+    ui.py --self-test    draws every screen in many sizes, without a window; --text N [W H] prints screen N
 """
 
-import bisect, glob, json, math, os, re, select, signal, subprocess, sys, termios, threading, time, tty
+import bisect, json, math, os, subprocess, sys, threading, time, traceback
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import model
-from draw import *
+from charts import ALONE, BLUE, CELL, CHARGE, CYAN, DRAIN, HOT, IDLE, LEVEL, REST, VIOLET
+from charts import battery, big, bins, box, card, plot, spark, still, under
+from draw import ARCH, BAD, BG, DIM, FAINT, GOOD, MUTED, PANEL, POPUP, TEXT, WARN, WHITE
+from draw import Canvas, ease, hints, lerp, options, pill, section, sky, wrap
 
 LOG = os.environ.get("BW_LOG", "/var/log/battery-workout")
 RUN = os.environ.get("BW_RUN", "/run/battery-workout")
 TOOL = os.environ.get("BW_TOOL", "/usr/local/bin/battery-workout")
 PREFS = os.path.expanduser("~/.config/battery-workout.json")
+# there while the window is on the screen: install.sh opens it again after an update
 VISIBLE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "battery-workout-visible")
 DEFAULTS = dict(animation=1, autostart=1, notify=1)
 
@@ -112,16 +115,6 @@ def volts(cells, d=2):
     return " / ".join(num(v / 1000, d) for v in cells)
 
 
-def wrap(text, w):
-    out = [""]
-    for word in text.split():
-        if out[-1] and len(out[-1]) + 1 + len(word) > w:
-            out.append(word)
-        else:
-            out[-1] += " " * bool(out[-1]) + word
-    return out
-
-
 def fit(text, w, rows):
     """As many whole sentences as there is room for."""
     while len(wrap(text, w)) > rows and ". " in text:
@@ -134,6 +127,11 @@ def cut(text, w):
 
 
 # ── data ──
+def nearest(vals, v):
+    """The place of the allowed value next to v: the settings can also be changed in the terminal."""
+    return min(range(len(vals)), key=lambda q: abs(vals[q] - v))
+
+
 def load_prefs():
     try:
         with open(PREFS) as f:
@@ -148,22 +146,6 @@ def save_prefs(d):
     with open(PREFS + ".new", "w") as f:
         json.dump(d, f)
     os.replace(PREFS + ".new", PREFS)
-    autostart(d["autostart"])
-
-
-def autostart(on):
-    """The icon in the tray right after login."""
-    p = os.path.expanduser("~/.config/autostart/battery-workout.desktop")
-    text = (
-        "[Desktop Entry]\nType=Application\nName=Battery"
-        " Workout\nIcon=batteryworkout\nExec=battery-workout-app --tray\n"
-    )
-    if on and read(p) != text:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
-            f.write(text)
-    elif not on and os.path.exists(p):
-        os.remove(p)
 
 
 class Data:
@@ -317,6 +299,8 @@ class Data:
     def follow(self, w):
         said = ""
         for line in w.stdout:
+            if self.closing:
+                break
             try:
                 d = json.loads(line)
             except ValueError:
@@ -326,6 +310,7 @@ class Data:
             if not self.active:
                 self.live = dict(d, phase="idle")
                 self.add(d, "idle")
+        w.stdout.close()  # nobody listens any more: the reader ends by itself
         if w.wait():
             self.blind = said or "Данные батареи недоступны"
 
@@ -374,10 +359,10 @@ class Data:
 
     def close(self):
         self.closing = True
-        self.want_watch = False  # the reader of the battery ends by itself when nobody listens any more
 
 
 # ── settings: key, name, allowed values, how to show, explanation; two values are a switch ──
+ONOFF = lambda yes, no: lambda v: yes if v else no
 GROUPS = (
     (
         "Циклы",
@@ -433,28 +418,28 @@ GROUPS = (
                 "resume",
                 "Продолжение после перезагрузки",
                 (0, 1),
-                None,
+                ONOFF("автоматически", "вручную"),
                 "Если ноутбук выключился во время разряда, циклы в любом случае запускаются вручную.",
             ),
             (
                 "autostart",
                 "Значок в области уведомлений",
                 (0, 1),
-                None,
+                ONOFF("включён", "выключен"),
                 "Появляется при входе в систему. На выполнение циклов не влияет.",
             ),
             (
                 "notify",
                 "Уведомления",
                 (0, 1),
-                None,
+                ONOFF("включены", "выключены"),
                 "Без звука: отключение питания, аварийная остановка, новая оценка состояния батареи.",
             ),
             (
                 "siren",
                 "Звуковой сигнал при перегреве",
                 (0, 1),
-                None,
+                ONOFF("включён", "выключен"),
                 "Громкий сигнал в любое время суток. В остальных случаях программа не издаёт звуков.",
             ),
         ),
@@ -466,7 +451,7 @@ GROUPS = (
                 "animation",
                 "Анимация",
                 (0, 1),
-                None,
+                ONOFF("включена", "выключена"),
                 "Во время разряда кадры обновляются реже, чтобы не влиять на измерения.",
             ),
         ),
@@ -500,8 +485,11 @@ SPANS = ((1800, "30 мин"), (3 * 3600, "3 ч"), (12 * 3600, "12 ч"))
 
 
 class App:
-    def __init__(self, data, splash=True):
+    """What window.py wants to know and to tell is described there; `saved` hears about changed preferences."""
+
+    def __init__(self, data, splash=True, saved=lambda prefs: None):
         self.d = data
+        self.saved = saved
         self.tab = self.before = 0
         self.prefs = load_prefs()
         self.t0 = time.time() if splash else 0
@@ -515,6 +503,8 @@ class App:
         self.sel = 0
         self.pending = {}
         self.push = 0
+        self.chart_at = 0
+        self.wrong = ""
         self.levels = None
         self.last = time.time()
         self.mouse = (-1, -1)
@@ -533,13 +523,32 @@ class App:
 
     @property
     def fps(self):
-        return (
-            2
-            if not self.lively
-            else 4 if self.d.active and self.d.live and self.d.live["phase"] == "discharge" else 8
-        )
+        """Few during a discharge: drawing takes current from the battery, and that is what is being measured."""
+        if not self.lively:
+            return 2
+        now = time.time()
+        if now - self.t0 < 1.4 or now - max(self.tab_at, self.chart_at) < 0.7:
+            return 20
+        return 4 if self.d.active and self.d.live and self.d.live["phase"] == "discharge" else 8
 
     def draw(self, c, t):
+        """A frame for the window; a mistake in one screen leaves the others usable."""
+        self.send()
+        try:
+            self.frame(c, t)
+            self.wrong = ""
+        except Exception as e:
+            wrong = f"{type(e).__name__}: {e}"
+            if wrong != self.wrong:
+                traceback.print_exc()
+            self.wrong = wrong
+            self.key_ = None
+            c.clear()
+            c.center(c.h // 2 - 1, cut(f"Ошибка отображения: {wrong}", c.w - 4), BAD)
+            text = "На выполнение циклов это не влияет. 1–5: другой раздел, Q: закрыть"
+            c.center(c.h // 2 + 1, cut(text, c.w - 4), DIM)
+
+    def frame(self, c, t):
         if c.w < 84 or c.h < 24:
             c.clear()
             c.center(c.h // 2 - 1, "Окно слишком маленькое", TEXT, bold=True)
@@ -580,8 +589,11 @@ class App:
             self.footer(c, t)
             if fresh < 1:
                 c.dim(ease(fresh), 3, c.h - 3)
+            # the charts reach down to the footer, there is no room for waves
+            if self.tab < 2 and self.d.live:
+                still(c, 0, c.h - 8, c.w, 6)
             if self.lively:
-                sky(c, t, self.mode()[1], 3, c.h - 2, waves=2 * (self.tab > 1 or not self.d.live))
+                sky(c, t, self.mode()[1])
             self.key_ = key
             self.base = c.snap()
         else:
@@ -596,7 +608,7 @@ class App:
         """Draws rows y0..y1 only when `key` changes, otherwise copies them."""
         old = self.cache.get(name)
         if not old or old[0] != key:
-            n, m = len(c.hits), len(c.quiet)
+            n = len(c.hits)
             area = self.area
             self.area = None
             draw()
@@ -604,7 +616,6 @@ class App:
                 key,
                 [[r[i][:] for r in (c.ch, c.fg, c.bg, c.bd)] for i in range(y0, y1)],
                 c.hits[n:],
-                c.quiet[m:],
                 self.area,
             )
             self.area = self.area or area
@@ -612,8 +623,7 @@ class App:
         for i, r in enumerate(old[1], y0):
             c.ch[i], c.fg[i], c.bg[i], c.bd[i] = (v[:] for v in r)
         c.hits += old[2]
-        c.quiet += old[3]
-        self.area = old[4] or self.area
+        self.area = old[3] or self.area
 
     def splash(self, c, t, age):
         c.clear()
@@ -632,7 +642,7 @@ class App:
                         c.put(x + j, y + n * 6 + i, ch, lerp(BG, q, out))
         text = "by Cactus"
         c.sweep((c.w - len(text)) // 2, y + 13, text, ARCH, 0, 40, False, ease((age - 0.35) / 0.5) * out)
-        sky(c, t, ARCH, 0, c.h, out)
+        sky(c, t, ARCH, out)
 
     def header(self, c, t):
         L = self.d.live
@@ -654,7 +664,7 @@ class App:
                 WHITE if i == self.tab else TEXT if self.hover == f"tab{i}" else DIM,
                 bold=i == self.tab,
             )
-            c.hit(x - 2, 0, len(n) + 4, f"tab{i}", 3)
+            c.hit(x - 2, 1, len(n) + 4, f"tab{i}", 2)
             spot.append((x, len(n)))
             x += len(n) + 4
         k = ease((t - self.tab_at) / 0.28) if self.lively else 1
@@ -678,6 +688,7 @@ class App:
         c.put(x + 1, y, "Пробел", TEXT)
         x += 10
         wrong = self.d.error or L and self.d.blind
+        short = ""
         if wrong:
             note, dot = cut(wrong, c.w - x - 5), BAD
         elif self.tab and on and L:
@@ -685,20 +696,20 @@ class App:
             note = f"{n} {clock(time.time() - L['since'])}" + (f" · цикл {L['cycle']}" if L["cycle"] else "")
             dot = r.main
         else:
-            note = "Циклы выполняются, окно можно закрыть" if on else "Циклы остановлены"
-            dot = GOOD if on else MUTED
-        end = c.w - 5 - len(note)
-        keys = [("Tab", "раздел"), ("↑↓", ("график", "график", "выбор", "выбор", "прокрутка")[self.tab])]
-        keys += [("←→", "изменение")] * (self.tab == 3) + [("Q", "закрыть")]
-        room = end - 3 - x
-        wide = lambda: sum(len(k) + len(v) + 4 for k, v in keys) - 3
-        while keys and (wrong or wide() > room):
+            short = "Циклы выполняются" if on else "Циклы остановлены"
+            note, dot = short + ", окно можно закрыть" * on, GOOD if on else MUTED
+        way = ("график", "график", "выбор", "выбор", "прокрутка")[self.tab]
+        keys = [("Tab", "раздел", "tab"), ("↑↓", way, "down")]
+        keys += [("←→", "изменение", "right")] * (self.tab == 3) + [("Q", "закрыть", "q")]
+        wide = lambda: sum(len(k) + len(v) + 4 for k, v, _ in keys) - 3
+        room = lambda: min(c.w - 2 * x, c.w - 16 - 2 * len(note))  # in the middle, clear of both sides
+        if short and wide() > room():
+            note = short
+        while keys and (wrong or wide() > room()):
             keys.pop(0 if len(keys) < 3 else -1)
-        px = max(x, min((c.w - wide()) // 2, end - 3 - wide()))
-        for k, v in keys:
-            c.put(px, y, k, TEXT)
-            c.put(px + len(k) + 1, y, v, DIM)
-            px += len(k) + len(v) + 4
+        if keys:
+            hints(c, y, keys, self.hover)
+        end = c.w - 5 - len(note)
         if x < end or wrong:
             c.right(c.w - 3, y, note, BAD if wrong else DIM)
             pulse = 0.30 + 0.30 * math.sin(t * 2.4) if on and self.lively else 0
@@ -729,7 +740,7 @@ class App:
         w = min(c.w - 8, len(text) + 6)
         x = (c.w - w) // 2
         y = c.h - 6
-        c.frame(x, y, w, 3, lerp(BG, col, 0.7 * k), lerp(BG, PANEL, k))
+        box(c, x, y, w, 3, lerp(BG, col, 0.7 * k), bg=lerp(BG, POPUP, k))
         c.put(x + 3, y + 1, cut(text, w - 6), lerp(BG, WHITE, k))
 
     # ── screen 1: the battery now ──
@@ -740,7 +751,7 @@ class App:
             text = wrap(wrong or "Чтение данных батареи…", 66)
             y = c.h // 2 - len(text) // 2
             if wrong:
-                c.frame((c.w - 74) // 2, y - 2, 74, len(text) + 4, WARN, PANEL, "Нет данных о батарее")
+                box(c, (c.w - 74) // 2, y - 2, 74, len(text) + 4, WARN, "Нет данных о батарее")
             for i, l in enumerate(text, y):
                 c.center(i, l, TEXT if wrong else DIM)
             return
@@ -750,7 +761,7 @@ class App:
         tw = 13 if c.w >= 124 else 11 if c.w >= 108 else 9
         h = body
         self.art = (3, 4, h, tw)
-        c.quiet.append((3, 3, (tw + 1) * 3 + 3, h + 1))
+        still(c, 3, 3, (tw + 1) * 3 + 3, h + 1)
         X = 3 + (tw + 1) * 3 + 3 + 4
         R = c.w - 3 - X
         on = self.d.active
@@ -817,7 +828,7 @@ class App:
         if plan:
             a, b = f"осталось {clock(plan - since)}", f"из {about(plan)}"
         elif ph == "unplugged":
-            a, b = "ожидание питания от сети", ""
+            a, b = "ожидание питания от сети" if w > 23 else "нет питания", ""
         elif ph == "cooling":
             a, b = "ожидание охлаждения", ""
         elif usual:
@@ -1003,7 +1014,7 @@ class App:
         for i, (name, value, col, key, vals) in enumerate(cards):
             q = x + i * (cw + 2)
             picked = key == f"view{self.view}"
-            c.card(q, y, cw, h, ramp.main if picked else None, key and self.hover == key)
+            card(c, q, y, cw, h, ramp.main if picked else None, key and self.hover == key)
             c.put(q + 2, y + 1, cut(name, cw - 3), TEXT if picked else DIM)
             c.put(q + 2, y + 2, cut(value, cw - 3), WHITE if col is TEXT else col, bold=True)
             if key:
@@ -1152,7 +1163,7 @@ class App:
         pts = all_[first:]
         name, cols, unit, dec, least = VIEWS[self.view]
         X, W, Y, H = x + 6, w - 13, y + 1, h - 2
-        c.quiet.append((0, Y, c.w, H + 1))
+        still(c, 0, Y, c.w, H + 1)
         if len(pts) < 3:
             c.center(y + h // 2, "График появится через минуту", MUTED)
             return
@@ -1252,7 +1263,7 @@ class App:
         h = len(body) + 2
         x = mx + 2 if mx + 2 + w < c.w - 2 else mx - w - 1
         y = max(3, min(my - 1, c.h - 3 - h))
-        c.frame(x, y, w, h, lerp(BG, col, 0.7), PANEL, head, col)
+        box(c, x, y, w, h, lerp(BG, col, 0.7), head, col)
         for r, b in enumerate(body, y + 1):
             c.put(x + 2, r, b[0], b[-1] if len(b) < 3 else DIM)
             if len(b) > 2:
@@ -1375,8 +1386,6 @@ class App:
             lambda: self.draw_charts(c, grow),
         )
 
-    chart_at = 0
-
     def draw_charts(self, c, grow):
         d = self.d
         key, text, why = d.verdict
@@ -1384,7 +1393,7 @@ class App:
         w = c.w - 6
         n = sum(q["n"] > 0 for q in d.cycles)  # number 0 was a measurement before the first cycle
         since = f"{n} {plural(n, 'цикл', 'цикла', 'циклов')} с {day(d.cycles[0]['at'])}" if n else ""
-        c.heading(3, 4, w, "Состояние батареи", note=since)
+        section(c, 3, 4, w, "СОСТОЯНИЕ БАТАРЕИ", note=since)
         c.put(3, 5, ic, col, bold=True)
         c.put(5, 5, text, WHITE if key == "few" else col, bold=True)
         c.put(5, 6, cut(why, c.w - 8), DIM)
@@ -1401,7 +1410,7 @@ class App:
                 ic, col = SIGN[q["way"]]
                 x = 3 + i * (cw + 2)
                 picked = self.metric == m
-                c.card(x, y, cw, 5, col if picked else None, self.hover == f"metric{m}")
+                card(c, x, y, cw, 5, col if picked else None, self.hover == f"metric{m}")
                 c.hit(x, y, cw, f"metric{m}", 5)
                 c.put(x + 2, y + 1, name, TEXT if picked else DIM)
                 word = {
@@ -1445,7 +1454,7 @@ class App:
             end -= len(note) + 1
         c.put(x - 2, y, "─" * (end - x + 2), FAINT)
         X, Y, W, H = 10, y + 2, c.w - 14, c.h - 5 - (y + 2)
-        c.quiet.append((0, y + 1, c.w, H + 3))
+        still(c, 0, y + 1, c.w, H + 3)
         if k == "curves":
             self.curves(c, X, Y, W, H, d.cycles, None)
             return
@@ -1585,7 +1594,7 @@ class App:
         same = self.d.signs["mah"]["cycles"]
         side = c.w >= 118
         w = 65 if side else c.w - 6
-        c.heading(3, 4, w, f"Циклы · {len(cs)}")
+        section(c, 3, 4, w, f"ЦИКЛЫ · {len(cs)}")
         columns = (("№", 9), ("мА·ч", 28), ("мин", 48), ("мА", 54), ("°C", 59), ("разброс", 67))
         for n, px in columns:
             c.right(px, y, n, MUTED)
@@ -1597,7 +1606,7 @@ class App:
             hov = self.hover == f"cyc{first + i}"
             col = TEXT if q["n"] in same else DIM
             if on:
-                c.pill(3, yy, w)
+                pill(c, 3, yy, w)
             elif hov:
                 c.fill(3, yy, w, 1, PANEL)
             for v, (_, px) in zip(
@@ -1629,7 +1638,7 @@ class App:
             self.detail(c, 7 + w, 4, c.w - 10 - w, low - 4, cs[self.sel], best, same)
 
     def detail(self, c, x, y, w, h, q, best, same):
-        c.heading(x, y, w, f"Цикл {q['n']}", note=f"{day(q['at'])}, {q['at'][11:16]}")
+        section(c, x, y, w, f"ЦИКЛ {q['n']}", note=f"{day(q['at'])}, {q['at'][11:16]}")
         ramp = CHARGE if q["mah"] == best else REST
         px = big(c, x, y + 2, num(q["mah"]), ramp) + 1
         tag, col = (
@@ -1679,8 +1688,8 @@ class App:
         yy += 2
         H = y + h - yy - 3
         if H >= 6:
-            c.heading(x, yy, w, "Напряжение слабой ячейки")
-            c.quiet.append((x, yy + 1, c.w - x, H + 2))
+            section(c, x, yy, w, "НАПРЯЖЕНИЕ СЛАБОЙ ЯЧЕЙКИ")
+            still(c, x, yy + 1, c.w - x, H + 2)
             self.curves(c, x + 5, yy + 2, w - 5, H - 2, self.d.cycles, q)
 
     # ── screen 4: settings ──
@@ -1688,71 +1697,18 @@ class App:
         return self.prefs[k] if k in self.prefs else self.pending.get(k, self.d.settings.get(k))
 
     def options(self, c, t):
-        n = len(OPTIONS)
-        heads = len(GROUPS)
-        W = min(c.w - 6, 96)
-        x = (c.w - W) // 2
-        R = x + W - 2
-        room = c.h - 7
-        loose = (
-            room >= n * 2 + heads * 2 - 1
-        )  # every setting with its explanation below, otherwise only the chosen one
-        gap = min(2, max(0, (room - n * (1 + loose) - heads - 3 * (not loose)) // (heads - 1)))
-        y = 4
-        i = 0
-        for g, items in GROUPS:
-            c.heading(
-                x, y, W, g, note="применяются со следующего этапа" if g == "Циклы" and self.d.active else ""
-            )
-            y += 1
-            for k, name, vals, show, hint in items:
-                on = i == self.row
-                hov = (
-                    self.hover
-                    and self.hover.rstrip("0123456789:") in ("row", "less", "more", "flip", "pick")
-                    and int(re.search(r"\d+", self.hover).group()) == i
-                )
+        groups = []
+        for heading, items in GROUPS:
+            later = " Применяется со следующего этапа." * (heading == "Циклы" and self.d.active)
+            lines = []
+            for k, name, vals, show, why in items:
                 v = self.value(k)
-                if on:
-                    c.pill(x, y, W)
-                    c.put(x + 2, y, "▸", WHITE)
-                elif hov:
-                    c.fill(x, y, W, 1, PANEL)
-                c.put(x + 4, y, name, WHITE if on else TEXT, bold=on)
-                c.hit(x, y, W, f"row{i}", 1 + loose)
-                if v is None:
-                    c.right(R - 1, y, "—", DIM)
-                elif show is None:
-                    text = "ВКЛ" if v else "ВЫКЛ"
-                    c.badge(R - len(text) - 2, y, text, GOOD if v else DIM)
-                    c.hit(R - 6, y, 6, f"flip{i}")
-                else:
-                    text = show(v)
-                    at = min(range(len(vals)), key=lambda q: abs(vals[q] - v))
-                    c.right(R - 1, y, text, WHITE if on else TEXT, bold=on)
-                    X = R - 35
-                    for q in range(14):
-                        here = q == round(at / (len(vals) - 1) * 13)
-                        tone = ARCH(q / 40) if q / 13 < at / (len(vals) - 1) else lerp(BG, MUTED, 0.6)
-                        c.put(X + q, y, "●" if here else "━", WHITE if here else tone)
-                        c.hit(X + q, y, 1, f"pick{i}:{round(q / 13 * (len(vals) - 1))}")
-                    if on:
-                        c.put(X - 2, y, "◂", WHITE if at else MUTED)
-                        c.put(X + 15, y, "▸", WHITE if at < len(vals) - 1 else MUTED)
-                    c.hit(X - 3, y, 3, f"less{i}")
-                    c.hit(X + 14, y, 3, f"more{i}")
-                if on:
-                    chosen = hint
-                if loose:
-                    c.put(x + 4, y + 1, cut(hint, W - 4), DIM if on else MUTED)
-                y += 1 + loose
-                i += 1
-            y += gap
-        c.quiet.append((0, 4, c.w, y - 3))
-        if not loose:
-            for q, l in enumerate(wrap(chosen, W - 4)[:2]):
-                c.put(x + 4, c.h - 5 + q, l, DIM)
-            c.quiet.append((0, c.h - 6, c.w, 4))
+                at = None if v is None else bool(v) if len(vals) == 2 else (nearest(vals, v), len(vals))
+                lines.append((name, at, "…" if v is None else show(v), why + later))
+            groups.append((heading, lines))
+        options(c, 3, 4, c.w - 6, groups, self.row, self.hover)
+        still(c, 0, 4, 82, c.h - 7)
+        still(c, 0, c.h - 8, c.w, 6)
 
     def change(self, i, way, to=None):
         k, n, vals, *_ = OPTIONS[i]
@@ -1760,7 +1716,7 @@ class App:
         v = self.value(k)
         if v is None:
             return
-        at = min(range(len(vals)), key=lambda q: abs(vals[q] - v))
+        at = nearest(vals, v)
         new = vals[
             to if to is not None else 1 - at if len(vals) == 2 else max(0, min(len(vals) - 1, at + way))
         ]
@@ -1769,15 +1725,16 @@ class App:
         if k in self.prefs:
             self.prefs[k] = new
             save_prefs(self.prefs)
+            self.saved(self.prefs)
             self.key_ = None
             return
         self.pending[k] = new
         self.push = time.time() + 0.5
         self.key_ = None
 
-    def send(self):
+    def send(self, now=False):
         """Saves changed settings half a second after the last key press."""
-        if self.pending and time.time() > self.push and not self.d.busy:
+        if self.pending and (now or time.time() > self.push) and not self.d.busy:
             todo = dict(self.pending)
 
             def after():
@@ -1873,7 +1830,7 @@ class App:
         for at, ic, col, title, text in self.story():
             if at[:10] != last:
                 last = at[:10]
-                lines_ += [None] * bool(lines_) + [(day(at), None)]
+                lines_ += [None] * bool(lines_) + [(day(at).upper(), None)]
             for i, l in enumerate(wrap(text, w - 36) or [""]):
                 lines_.append(
                     (at[11:16] if not i else "", ic if not i else " ", col, title if not i else "", l)
@@ -1892,7 +1849,7 @@ class App:
             if l is None:
                 continue
             if l[1] is None:
-                c.heading(3, y + i, w, l[0])
+                section(c, 3, y + i, w, l[0])
                 continue
             tm, ic, col, title, text = l
             c.put(4, y + i, tm, MUTED)
@@ -1902,13 +1859,24 @@ class App:
             c.put(36, y + i, text if star < 0 else text[:star], TEXT if ic not in "· " else MUTED)
             if star >= 0:
                 c.put(36 + star, y + i, text[star:], GOOD)
-        c.quiet.append((0, y, c.w, len(seen) + 1))
-        c.quiet.append((0, c.h - 5, c.w, 3))
+        still(c, 0, y, c.w, len(seen) + 1)
+        still(c, 0, c.h - 5, c.w, 3)
         if self.scroll:
             c.right(c.w - 3, 4, f"↓ ещё {self.scroll}", MUTED)
         c.put(3, c.h - 4, "Файлы журнала: " + LOG, MUTED)
 
-    # ── keys and mouse ──
+    # ── the window: keys, the mouse, coming and going ──
+    def shown(self, yes):
+        if yes:
+            open(VISIBLE, "w").close()
+        else:
+            self.send(True)
+            if os.path.exists(VISIBLE):
+                os.remove(VISIBLE)
+
+    def close(self):
+        self.d.close()
+
     def go(self, i):
         if i != self.tab:
             self.before, self.tab = self.tab, i
@@ -1920,8 +1888,8 @@ class App:
         k = {"й": "q", "Й": "q", "Q": "q"}.get(k, k)
         step = {"up": -1, "down": 1, "pgup": -10, "pgdn": 10}.get(k)
         tab = self.tab
-        self.d.error = "" if k not in ("move",) else self.d.error
-        if k in ("q", "ctrl-c"):
+        self.d.error = ""
+        if k in ("q", "ctrl-q", "ctrl-w"):
             self.quit = True
         elif k == "space":
             self.d.toggle()
@@ -1949,8 +1917,10 @@ class App:
         elif k[:4] in ("less", "more", "flip"):
             self.change(int(k[4:]), -1 if k[:4] == "less" else 1)
         elif k[:4] == "pick":
-            i, q = map(int, k[4:].split(":"))
+            i, q = map(int, k[4:].split())
             self.change(i, 0, q)
+        elif k == "drag" and tab == 3 and (self.hover or "").startswith(f"pick {self.row} "):
+            self.key(self.hover)  # the slider that was taken hold of, not the ones the mouse passes
         elif k in ("wheelup", "wheeldown") and tab == 0:
             self.span = max(0, min(2, self.span + (1 if k == "wheeldown" else -1)))
         elif k in ("+", "=", "-") and tab == 0:
@@ -1974,160 +1944,6 @@ class App:
             self.scroll -= step * 2
 
 
-KEYS = {
-    "\x1b[A": "up",
-    "\x1b[B": "down",
-    "\x1b[C": "right",
-    "\x1b[D": "left",
-    "\x1bOA": "up",
-    "\x1bOB": "down",
-    "\x1bOC": "right",
-    "\x1bOD": "left",
-    "\x1b[5~": "pgup",
-    "\x1b[6~": "pgdn",
-    "\x1b[H": "home",
-    "\x1b[F": "end",
-    "\x1b[Z": "backtab",
-    "\x1b[I": "focus",
-    "\x1b[O": "blur",
-    " ": "space",
-    "\t": "tab",
-    "\r": "enter",
-    "\n": "enter",
-    "\x03": "ctrl-c",
-}
-TOKEN = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b|.", re.S)
-
-
-def keys(text, app, hits):
-    """Keys, and what lies under the mouse as if it were a key."""
-    for m in TOKEN.finditer(text):
-        if m.group(4):
-            b, x, y = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1
-            app.mouse = (x, y)
-            app.hover = next(
-                (k for hx, hy, w, h, k in reversed(hits) if hx <= x < hx + w and hy <= y < hy + h), None
-            )
-            if b in (64, 65):
-                yield "wheelup" if b == 64 else "wheeldown"
-            elif b == 0 and m.group(4) == "M" and app.hover:
-                yield app.hover
-        elif m.group() in KEYS:
-            yield KEYS[m.group()]
-        elif len(m.group()) == 1 and m.group() != "\x1b":
-            yield m.group()
-
-
-def read(path):
-    try:
-        with open(path) as f:
-            return f.read()
-    except OSError:
-        return ""
-
-
-SCREENS = os.environ.get("BW_SCREENS", "/sys/class/drm/card*-*/dpms")
-
-
-def visible():
-    """Nothing is drawn while the window is in the tray or the screen is off (lid closed): that would only warm the
-    laptop."""
-    if read(VISIBLE)[:1] == "0":
-        return False
-    on = [read(p).strip() for p in glob.glob(SCREENS)]
-    return not on or "On" in on
-
-
-ON, OFF = (
-    "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J",
-    "\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?7h\x1b[?25h\x1b[?1049l",
-)
-
-
-def run():
-    d = Data()
-    app = App(d, "--quiet" not in sys.argv)
-    old = termios.tcgetattr(0)
-    size = lambda: tuple(os.get_terminal_size(1))
-    c = Canvas(*size())
-    front = seen = True
-    look = due = drawn = 0
-
-    def out(b):
-        b = memoryview(b.encode())
-        while b:
-            b = b[os.write(1, b) :]
-
-    signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-    try:
-        tty.setcbreak(0)
-        out(ON)
-        d.start()
-        while not app.quit:
-            now = time.time()
-            if now > look:
-                seen = visible()
-                look = now + 0.4
-            if now >= due:
-                if seen:
-                    if (c.w, c.h) != size():
-                        c = Canvas(*size())
-                        app.key_ = None
-                        app.cache.clear()
-                        out("\x1b[2J")
-                    try:
-                        app.draw(c, now)
-                    except Exception as e:
-                        c.clear()
-                        app.key_ = None
-                        c.center(
-                            c.h // 2 - 1,
-                            cut(f"Ошибка отображения: {type(e).__name__}: {e}", c.w - 4),
-                            BAD,
-                        )
-                        c.center(
-                            c.h // 2 + 1,
-                            cut(
-                                "На выполнение циклов это не влияет. 1–5: другой раздел, Q: закрыть", c.w - 4
-                            ),
-                            DIM,
-                        )
-                    buf = [f"\x1b[{y + 1};{x + 1}H{r}" for y, x, r in c.changes()]
-                    if buf:
-                        out("\x1b[?2026h" + "".join(buf) + "\x1b[?2026l")
-                moving = now - app.t0 < 1.4 or now - max(app.tab_at, app.chart_at) < 0.7
-                drawn = now
-                due = now + (
-                    0.5
-                    if not seen
-                    else 1 / 20 if moving and app.lively else 1 / app.fps if front else 1 / min(5, app.fps)
-                )
-            app.send()
-            if select.select([0], [], [], max(0, due - time.time()))[0]:
-                data = os.read(0, 8192)
-                if not data:
-                    break
-                for k in keys(data.decode("utf-8", "replace"), app, list(c.hits)):
-                    if k in ("focus", "blur"):
-                        front = k == "focus"
-                        app.hover = app.hover if front else None
-                        app.mouse = app.mouse if front else (-1, -1)
-                    else:
-                        app.key(k)
-                due = min(due, max(time.time(), drawn + 0.04)) if seen else due
-    except (OSError, KeyboardInterrupt):
-        pass  # the terminal is gone: the window was closed
-    finally:
-        d.close()
-        try:
-            out(OFF)
-            termios.tcsetattr(0, termios.TCSADRAIN, old)
-        except (OSError, termios.error):
-            pass
-        os._exit(0)
-
-
 def loaded():
     d = Data()
     d.want_watch = False
@@ -2137,7 +1953,7 @@ def loaded():
 
 
 def offscreen(tab, w=135, h=38, live=None, t=None, d=None, **state):
-    """One finished frame without a terminal (tests, pictures)."""
+    """One finished frame without a window (tests, pictures)."""
     d = d or loaded()
     d.poll()
     d.settings = dict(
@@ -2159,7 +1975,7 @@ def offscreen(tab, w=135, h=38, live=None, t=None, d=None, **state):
     c = Canvas(w, h)
     for k, v in state.items():
         setattr(a, k, v)
-    a.draw(c, t)
+    a.frame(c, t)
     return c
 
 
@@ -2234,7 +2050,5 @@ if __name__ == "__main__":
     elif "--text" in sys.argv:
         a = sys.argv[sys.argv.index("--text") + 1 :]
         print("\n".join("".join(r).rstrip() for r in offscreen(int(a[0]) - 1, *map(int, a[1:3])).ch))
-    elif not sys.stdin.isatty():
-        sys.exit("Требуется терминал. Окно программы открывает команда battery-workout-app")
     else:
-        run()
+        sys.exit("Окно программы открывает команда battery-workout-app")

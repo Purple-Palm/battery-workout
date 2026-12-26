@@ -1,8 +1,8 @@
-"""Drives the real window program in a pseudo-terminal against a fake tool; the battery and the settings of the user
-are not touched. Needs python-pexpect.
+"""Drives the real window with keys and the mouse, without a screen and with a fake tool in place of the program: the battery,
+the desktop and the settings of the user are not touched.
 python3 test_ui.py [1|2]: one of the halves, they can run at the same time; without a number both."""
 
-import json, os, re, shutil, subprocess, sys, tempfile, threading, time, pexpect
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 half = sys.argv[1:]
@@ -70,34 +70,99 @@ watch)
 esac
 """)
 os.chmod(d + "/tool", 0o755)
-env = dict(
-    os.environ,
+os.environ.update(
     HOME=d + "/home",
     XDG_RUNTIME_DIR=d + "/run",
     BW_LOG=d + "/log",
     BW_RUN=d + "/run",
     BW_TOOL=d + "/tool",
-    BW_SCREENS=d + "/screen*",
-    PYTHONDONTWRITEBYTECODE="1",
+    QT_QPA_PLATFORM="offscreen",
+    QT_SCALE_FACTOR="1",
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",  # nobody to register with, nobody to disturb
+)
+sys.path.insert(0, ROOT + "/lib")
+sys.dont_write_bytecode = True
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
+from PyQt6.QtWidgets import QApplication
+import tray, window
+
+qt = QApplication([])
+window.SCREENS = d + "/screen*"
+K, B = Qt.Key, Qt.MouseButton
+NAMES = dict(
+    up=K.Key_Up, down=K.Key_Down, left=K.Key_Left, right=K.Key_Right, tab=K.Key_Tab, space=K.Key_Space
 )
 
 
-def check(name, ok):
-    print("PASS" if ok else "FAIL", name, flush=True)
+def check(name, ok, note=""):
+    print("PASS" if ok else "FAIL", name, "" if ok else note, flush=True)
     ok or bad.append(name)
 
 
-def shown(seconds=0.8):
-    end = time.time() + seconds
-    t = ""
-    while time.time() < end:
-        try:
-            t += p.read_nonblocking(65536, 0.1)
-        except pexpect.TIMEOUT:
-            pass
-        except pexpect.EOF:
-            break
-    return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", t)
+def spin(sec, until=lambda: False):
+    end = time.time() + sec
+    while time.time() < end and not until():
+        qt.processEvents()
+        time.sleep(0.01)
+
+
+def win():
+    return t.desk.window
+
+
+def show():
+    """Opens the window in its usual size: a computer without a screen has room for the smallest only."""
+    t.desk.show()
+    win().resize(135 * 9 + 16, 38 * 19 + 16)
+
+
+def screen():
+    return "\n".join("".join(r).rstrip() for r in win().canvas.ch) if win() else ""
+
+
+def shown(*words, sec=6):
+    """What is on the screen, as soon as all these words are there."""
+    spin(0.15)
+    spin(sec, lambda: all(v in screen() for v in words))
+    return all(v in screen() for v in words)
+
+
+def key(*names):
+    for n in names:
+        for what in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            code = NAMES.get(n, K.Key_unknown)
+            qt.sendEvent(
+                win(),
+                QKeyEvent(
+                    what, code, Qt.KeyboardModifier.NoModifier, " " if n == "space" else n * (len(n) == 1)
+                ),
+            )
+        spin(0.05)
+
+
+def mouse(what, x, y, held=B.NoButton):
+    b = win().brush
+    p = QPointF(win().x0 + (x + 0.5) * b.w, win().y0 + (y + 0.5) * b.h)
+    T = QEvent.Type
+    kind = dict(move=T.MouseMove, press=T.MouseButtonPress, release=T.MouseButtonRelease)[what]
+    button = B.NoButton if what == "move" else B.LeftButton
+    held = B.LeftButton if what == "press" else held
+    qt.sendEvent(
+        win(), QMouseEvent(kind, p, win().mapToGlobal(p), button, held, Qt.KeyboardModifier.NoModifier)
+    )
+    spin(0.05)
+
+
+def click(x, y):
+    mouse("move", x, y)
+    mouse("press", x, y)
+    mouse("release", x, y)
+
+
+def find(word):
+    """Where a word stands on the screen: (column, row)."""
+    return next((r.index(word), y) for y, r in enumerate(screen().split("\n")) if word in r)
 
 
 def called():
@@ -108,108 +173,119 @@ def prefs():
     return json.load(open(d + "/home/.config/battery-workout.json"))
 
 
-def start():
-    return pexpect.spawn(
-        sys.executable, [ROOT + "/lib/ui.py"], env=env, dimensions=(32, 112), encoding="utf-8", timeout=8
-    )
+def leave():
+    """Closes the window with Q on the Russian layout."""
+    key("й")
+    spin(3, lambda: not win())
 
 
 auto = d + "/home/.config/autostart/battery-workout.desktop"
+marker = d + "/run/battery-workout-visible"
+os.makedirs(d + "/home/.local/state")
+open(d + "/home/.local/state/battery-workout.json", "w").write(
+    '{"window": [30, 20, 1100, 640], "verdict": "few"}'
+)
 if half == ["1"]:
     open(d + "/broken", "w").close()
-    p = start()
-    check("it says why the battery cannot be read", "Не загружен модуль ядра" in shown(3))
-    p.send("q")
-    p.expect(pexpect.EOF)
-    p.close()
+    t = tray.Tray()
+    t.start()
+    check("it will start after login", "battery-workout-app --tray" in open(auto).read())
+    show()
+    check("a window, although version 1 kept its place in another way", win() and win().isVisible())
+    check("it says why the battery cannot be read", shown("Не загружен модуль ядра"), screen())
+    leave()
     os.remove(d + "/broken")
-    p = start()
-    t = shown(3.5)
+    show()
     check(
         "without cycles: a live reading, the charge of every cell and how long the laptop would last",
-        "3,940 В" in t
-        and "74 %" in t
-        and "91 %" in t
-        and "66 %" in t
-        and "Обычный режим" in t
-        and "автономной работы" in t
-        and "Запустить" in t,
+        shown("3,940 В", "74 %", "91 %", "67 %", "Обычный режим", "автономной работы", "Запустить"),
+        screen(),
     )
-    p.send("\x1b[<35;10;10M")
-    t = shown()
+    check("the installer can tell that the window is open", os.path.exists(marker))
+    mouse("move", 10, 10)
     check(
-        "the mouse on a cell tells more about it", "Ячейка 1" in t and "Слабая ячейка" in t and "200 мОм" in t
+        "the mouse on a cell tells more about it",
+        shown("Ячейка 1", "Слабая ячейка", "200 мОм"),
+        screen(),
     )
-    p.send("\x1b[<0;40;10M\x1b[<0;40;10m")
-    shown(0.4)
-    p.send("\x1b[<35;110;1M")
-    shown(0.3)
-    p.send("2")
-    t = shown(1.2)
-    check("charts: a clear rise is recognised", "улучшается" in t)
-    p.send("\x1b[A")
-    t = shown()
-    check("discharge curves", "лучший" in t)
-    p.send("3")
-    t = shown()
-    check("table of cycles", "26.12 14:00" in t)
-    p.send("\x1b[B")
-    shown(0.4)
-    p.send("4")
-    shown(0.6)
-    p.send("\x1b[B\x1b[C")
-    shown(1.5)
-    check("a setting is saved once, with one call", called().count("set discharge_to_mv=3350") == 1)
-    p.send("\x1b[D" * 9)
-    shown(1.5)
+    click(*find("Графики"))
+    check("a click on a tab; a clear rise is recognised", shown("улучшается", "СОСТОЯНИЕ БАТАРЕИ"), screen())
+    key("up")
+    check("discharge curves", shown("━ лучший"), screen())
+    key("3")
+    check("table of cycles", shown("26.12 14:00", "ЦИКЛ 14"), screen())
+    key("down")
+    check("the next cycle", shown("ЦИКЛ 13"), screen())
+    key("tab")
+    check("settings", shown("Напряжение окончания разряда", "3,30 В"), screen())
+    key("down", "right")
+    spin(1.5)
+    check("a setting is saved once, with one call", called().count("set discharge_to_mv=3350") == 1, called())
+    key(*["left"] * 9)
+    spin(1.5)
     check(
         "never below the limit",
         "set discharge_to_mv=3200" in called() and not any("=31" in v for v in called()),
+        called(),
     )
-    p.send("\x1b[B" * 6 + "\x1b[C")
-    shown(0.5)
+    n = len(called())
+    x, y = find("●")
+    mouse("move", x, y)
+    mouse("press", x, y)
+    [mouse("move", x + i, y + i // 6, B.LeftButton) for i in range(1, 8)]
+    mouse("release", x + 7, y + 1)
+    spin(0.8, lambda: any(v.startswith("set cycles=") for v in called()))
+    sets = [v for v in called()[n - 1 :] if v.startswith("set")]
+    check(
+        "a slider can be dragged, whatever the mouse passes",
+        len([v for v in sets if v.startswith("set cycles=")]) == 1 == sum(v != "settings" for v in sets),
+        sets,
+    )
+    key(*["down"] * 7, "right")
     off = not os.path.exists(auto) and prefs()["autostart"] == 0
-    p.send("\x1b[C")
-    shown(0.5)
+    key("right")
     check(
         "icon after login: off and on again",
         off and "--tray" in open(auto).read() and prefs()["autostart"] == 1,
     )
-    p.send("\x1b[B\x1b[C")
-    shown(0.5)
-    check("notifications can be switched off", prefs()["notify"] == 0)
-    p.send("\x1b[<0;105;2M")
-    t = shown()
-    check("mouse opens the journal", "Разряд, цикл" in t)
-    p.send("\x1b[<65;50;20M\x1b[<64;50;20M\x1b[<35;60;12M\x1b[I\x1b[O")
-    shown(0.4)
+    key("down", "right")
+    check("notifications can be switched off", prefs()["notify"] == 0 and not t.desk.stay)
+    key("up", "up", "up", "right")
+    leave()
+    spin(1, lambda: "set temp_max=39" in called() or "set temp_max=40" in called())
+    show()
+    click(*find("Журнал")) if shown("Журнал") else None
+    check("mouse opens the journal", shown("Разряд, цикл", "26 ДЕКАБРЯ"), screen())
+    text = screen()
+    p = QPointF(400, 400)
+    for way in (1, 1, -1):
+        qt.sendEvent(
+            win(),
+            QWheelEvent(
+                p, win().mapToGlobal(p), QPoint(), QPoint(0, 120 * way), B.NoButton,
+                Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+            ),
+        )  # fmt: skip
+    spin(0.3)
+    check("the wheel scrolls it", screen() != text and "ещё" in screen(), screen())
     open(d + "/log/phases.jsonl", "a").write(
         "\n"
         + json.dumps(dict(at="2026-12-27 00:00:00", cycle=99, phase="rest_full", seconds=5, cells=None))
         + "\n"
     )
-    p.send("5")
-    t = shown(1.6)
-    check(
-        "a broken record does not close the window", p.isalive() and "На выполнение циклов это не влияет" in t
-    )
-    p.send("1")
-    t = shown(1)
-    check("... and the other screens work", "3,940 В" in t)
-    p.setwinsize(20, 60)
-    t = shown(1)
-    check("a small window says so", "Окно слишком маленькое" in t)
-    p.setwinsize(40, 150)
-    shown(0.5)
-    p.send("й")
-    p.expect(pexpect.EOF)
-    p.close()
-    check("Q on the Russian layout closes the window", p.exitstatus == 0)
-    check("… without stopping anything", "stop" not in called())
-    time.sleep(2.2)
-    check(
-        "no helper left behind", not subprocess.run(["pgrep", "-f", d + "/tool"], capture_output=True).stdout
-    )
+    check("a broken record does not close the window", shown("На выполнение циклов это не влияет"), screen())
+    key("1")
+    check("... and the other screens work", shown("3,940 В"), screen())
+    win().setMinimumSize(0, 0)
+    win().resize(60 * 9 + 16, 20 * 19 + 16)
+    check("a small window says so", shown("Окно слишком маленькое"), screen())
+    leave()
+    check("Q on the Russian layout closes the window", not win())
+    check("… without stopping anything", "stop" not in called(), called())
+    check("… and the installer can tell", not os.path.exists(marker))
+    helper = lambda: subprocess.run(["pgrep", "-f", d + "/tool"], capture_output=True).stdout
+    spin(4, lambda: not helper())
+    check("no helper left behind", not helper(), helper())
 else:
     state = dict(
         ac=1,
@@ -234,57 +310,73 @@ else:
             if on:
                 open(d + "/run/state.new", "w").write(json.dumps(dict(state, t=time.time())))
                 os.replace(d + "/run/state.new", d + "/run/state.json")
-            time.sleep(0.3)
+            time.sleep(0.2)
 
     threading.Thread(target=engine, daemon=True).start()
     time.sleep(0.4)
-    p = start()
-    t = shown(3.5)
+    t = tray.Tray()
+    t.start()
+    tip = t.desk.icon.toolTip()
+    check(
+        "the icon tells what is going on", re.search(r"\nЗаряд 5:\d\d · цикл 15 · 21 мА·ч · 24 °C$", tip), tip
+    )
+    check("the menu offers to stop", t.go.text() == "Остановить циклы" and "продолжатся" in t.leave.text())
+    show()
     check(
         "running cycles are shown",
-        "Заряд" in t and "цикл 15" in t and "Остановить" in t and "окно можно закрыть" in t,
+        shown("Заряд", "цикл 15", "Остановить", "окно можно закрыть"),
+        screen(),
     )
     state.update(phase="discharge", cur=-530, since=time.time())
-    t = shown(1.8)
-    check("the phase changes by itself", "Разряд" in t and "работает от батареи" in t)
+    check("the phase changes by itself", shown("Разряд", "работает от батареи"), screen())
     open(d + "/log/phases.jsonl", "a").write(
         "\n" + json.dumps(dict(rows[1], at="2026-12-26 20:00:00", cycle=15, mah=140)) + "\n"
     )
-    t = shown(2.2)
-    check("a finished discharge is announced", "Разряд завершён: 140 мА·ч" in t)
+    check("a finished discharge is announced", shown("Разряд завершён: 140 мА·ч"), screen())
     state.update(phase="unplugged", ac=0, cur=-700)
-    t = shown(1.8)
-    check("without the charger", "ожидание питания" in t)
-    open(d + "/run/battery-workout-visible", "w").write("0")
-    shown(1)
-    n = len(shown(1.5))
-    check("nothing is drawn while hidden in the tray", n == 0)
-    open(d + "/run/battery-workout-visible", "w").write("1")
-    t = shown(1)
-    check("… and it wakes up again", len(t) > 0)
+    check("without the charger", shown("ожидание питания"), screen())
+    n = [0]
+    draw = win().app.draw
+    win().app.draw = lambda *a: (n.__setitem__(0, n[0] + 1), draw(*a))
+    win().hide()
+    spin(0.2)
+    n[0] = 0
+    spin(1.5)
+    check("nothing is drawn while hidden in the tray", n[0] == 0, n)
+    t.desk.show()
+    spin(1)
+    check("… and it wakes up again", n[0] > 1, n)
     open(d + "/screen1", "w").write("Off\n")
-    shown(1)
-    n = len(shown(1.2))
+    spin(1.5)
+    n[0] = 0
+    spin(1.2)
+    quiet = n[0]
     open(d + "/screen1", "w").write("On\n")
-    t = shown(1)
-    check("nothing is drawn while the screen is off", n == 0 and len(t) > 0)
-    p.send("\x1b[<0;8;31M")
-    shown(1)
-    check("the button stops the cycles", "stop" in called())
+    spin(1.5)
+    check("nothing is drawn while the screen is off", quiet == 0 and n[0] > 0, (quiet, n))
+    click(*find("Остановить"))
+    spin(2, lambda: "stop" in called())
+    check("the button stops the cycles", "stop" in called(), called())
     on = False
     time.sleep(0.4)
     os.remove(d + "/run/state.json")
-    t = shown(3)
-    check("stopped cycles are shown", "Циклы остановлены" in t and "Запустить" in t)
-    p.send(" ")
-    shown(0.8)
-    check("space starts them", "start" in called())
-    check("... but it does not claim that they run when they do not", "Циклы не выполняются" in shown(9))
-    p.close(force=False)
-    time.sleep(0.3)
-    check("closing the terminal ends the program", not p.isalive())
-    check("… and does not stop the cycles", called().count("stop") == 1)
+    check("stopped cycles are shown", shown("Циклы остановлены", "Запустить", sec=12), screen())
+    key("space")
+    spin(3, lambda: "start" in called())
+    check("space starts them", "start" in called(), called())
+    check(
+        "... but it does not claim that they run when they do not",
+        shown("Циклы не выполняются", sec=12),
+        screen(),
+    )
+    t.refresh()
+    check("the menu offers to start", t.go.text() == "Запустить циклы" and t.leave.text() == "Выход")
+    n = called().count("stop")
+    win().close()
+    spin(1, lambda: not win())
+    check("closing the window does not stop the cycles", not win() and called().count("stop") == n)
     open(d + "/end", "w").close()
-    time.sleep(0.6)
-shutil.rmtree(d)
-sys.exit(bool(bad))
+    time.sleep(0.4)
+print("the end", flush=True)
+shutil.rmtree(d, ignore_errors=True)
+os._exit(bool(bad))

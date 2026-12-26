@@ -1,6 +1,6 @@
-"""Checks the icon and the window in an invisible KDE session of its own (own home, bus, screen and a fake tool):
-the desktop, the settings and the battery of the user are not touched. Needs KDE Plasma.
-python3 test_tray.py [1|2]: one of the halves; without a number both at the same time (about 40 s)."""
+"""Checks the icon, the window and the notifications in an invisible KDE session of its own (own home, bus, screen and a fake
+tool): the desktop, the settings and the battery of the user are not touched. Needs KDE Plasma; test_ui.py does not.
+python3 test_tray.py [1|2]: one of the halves; without a number both at the same time (about 30 s)."""
 
 import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
@@ -20,10 +20,6 @@ if "NEST" not in os.environ:  # outside: build the session and start this file i
         os.chmod(d, 0o755)
         open(d + "/bus.conf", "w").write(BUS)
         for a, b in (
-            ("konsole/BatteryWorkout.profile", "konsole"),
-            ("konsole/BatteryWorkout.colorscheme", "konsole"),
-            ("color-schemes/BatteryWorkout.colors", "color-schemes"),
-            ("locale/konsole.mo", "locale/en@batteryworkout/LC_MESSAGES"),
             ("battery-workout.desktop", "applications"),
             ("batteryworkout.svg", "icons/hicolor/scalable/apps"),
         ):
@@ -44,30 +40,15 @@ if "NEST" not in os.environ:  # outside: build the session and start this file i
             XDG_SESSION_TYPE="wayland",
             NEST=d,
         )
+        kwin = (
+            "kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --socket"
+            " bw-test"
+        )
         jobs.append((
             d,
             subprocess.Popen(
-                [
-                    "timeout",
-                    "-k",
-                    "3",
-                    "58",
-                    "dbus-run-session",
-                    f"--config-file={d}/bus.conf",
-                    "--",
-                    "kwin_wayland",
-                    "--virtual",
-                    "--width",
-                    "1366",
-                    "--height",
-                    "768",
-                    "--no-lockscreen",
-                    "--no-global-shortcuts",
-                    "--socket",
-                    "bw-test",
-                    "--exit-with-session",
-                    d + "/inner",
-                ],
+                ["timeout", "-k", "3", "58", "dbus-run-session", f"--config-file={d}/bus.conf", "--"]
+                + [*kwin.split(), "--exit-with-session", d + "/inner"],
                 env=env,
                 stdout=open(d + "/out", "w"),
                 stderr=subprocess.STDOUT,
@@ -94,6 +75,7 @@ bus = QDBusConnection.sessionBus()
 items = []
 said = []
 wrong = []
+told = []
 
 
 @pyqtClassInfo("D-Bus Interface", "org.kde.StatusNotifierWatcher")
@@ -121,6 +103,18 @@ class Panel(QObject):
         return 0
 
 
+@pyqtClassInfo("D-Bus Interface", "org.freedesktop.Notifications")
+class Notes(QObject):
+    """Writes down what it is told to show."""
+
+    ActionInvoked = pyqtSignal("uint", str)
+
+    @pyqtSlot(str, "uint", str, str, str, "QStringList", "QVariantMap", int, result="uint")
+    def Notify(self, name, old, icon, title, text, buttons, hints, wait):
+        told.append(dict(title=title, text=text, icon=icon, buttons=buttons, hints=hints))
+        return 7
+
+
 @pyqtClassInfo("D-Bus Interface", "org.test.Sink")
 class Sink(QObject):
     @pyqtSlot(str)
@@ -128,15 +122,25 @@ class Sink(QObject):
         said.append(v)
 
 
-panel = Panel()
-sink = Sink()
+panel, sink, notes = Panel(), Sink(), Notes()
 X = QDBusConnection.RegisterOption
-bus.registerObject(
-    "/StatusNotifierWatcher", panel, X.ExportAllSlots | X.ExportAllSignals | X.ExportAllProperties
-)
-bus.registerService("org.kde.StatusNotifierWatcher")
-bus.registerObject("/", sink, X.ExportAllSlots)
-bus.registerService("org.test.Sink")
+for path, thing, what, name in (
+    (
+        "/StatusNotifierWatcher",
+        panel,
+        X.ExportAllSlots | X.ExportAllSignals | X.ExportAllProperties,
+        "org.kde.StatusNotifierWatcher",
+    ),
+    ("/", sink, X.ExportAllSlots, "org.test.Sink"),
+    (
+        "/org/freedesktop/Notifications",
+        notes,
+        X.ExportAllSlots | X.ExportAllSignals,
+        "org.freedesktop.Notifications",
+    ),
+):
+    bus.registerObject(path, thing, what)
+    bus.registerService(name)
 
 
 def spin(sec, until=lambda: False):
@@ -166,9 +170,8 @@ def js(code, k=[0]):
 def windows():
     for _ in range(3):
         v = js(
-            "tell(our.map(w => ({title: w.caption, at: [w.frameGeometry.x, w.frameGeometry.y,"
-            " w.frameGeometry.width, w.frameGeometry.height], small: w.minimized, hidden: w.skipTaskbar,"
-            " active: workspace.activeWindow === w})))"
+            "tell(our.map(w => ({title: w.caption, file: w.desktopFileName, size: [w.frameGeometry.width,"
+            " w.frameGeometry.height], active: workspace.activeWindow === w})))"
         )
         if v is not None:
             return v
@@ -176,19 +179,35 @@ def windows():
 
 
 def call(*a):
-    r = subprocess.run(
-        ["busctl", "--user", "call", *a], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+    """busctl --user call, in the background: the test itself may have to answer. Returns what it has printed, or None."""
+    p = subprocess.Popen(
+        ["busctl", "--user", "--json=short", "call", "--", *a],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    wrong.append(r.stderr.strip())
-    return r.returncode == 0
+    spin(5, lambda: p.poll() is not None)
+    out, err = p.communicate(timeout=1)
+    wrong.append(err.strip())
+    return None if p.returncode else out
 
 
 def click():
     call(items[-1], "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", "ii", "0", "0")
 
 
+def choose(word):
+    """Clicks an entry of the menu of the icon."""
+    menu = items[-1], "/MenuBar", "com.canonical.dbusmenu"
+    found = re.search(
+        r'\[(\d+),\{[^{}]*(?:\{[^{}]*\}[^{}]*)*?"label":\{"type":"s","data":"' + word,
+        call(*menu, "GetLayout", "iias", "0", "-1", "0") or "",
+    )
+    return found and call(*menu, "Event", "isvu", found[1], "clicked", "s", "", "0") is not None
+
+
 def ask(*a):
-    return call("org.cactus.BatteryWorkout", "/app", "org.cactus.BatteryWorkout", *a)
+    return call("org.cactus.BatteryWorkout", "/app", "org.cactus.BatteryWorkout", *a) is not None
 
 
 def read(p):
@@ -201,16 +220,6 @@ def read(p):
 
 def check(name, ok, note=""):
     print("PASS" if ok else "FAIL", name, "" if ok else note, flush=True)
-
-
-def inside():
-    return [
-        v
-        for v in subprocess.run(
-            ["pgrep", "-f", ROOT + "/lib/ui.py"], capture_output=True, text=True
-        ).stdout.split()
-        if f"NEST={N}" in read(f"/proc/{v}/environ")
-    ]
 
 
 state = dict(
@@ -242,15 +251,12 @@ for v in ("run", "log", "bin"):
     os.mkdir(f"{N}/{v}")
 for v in ("phases.jsonl", "samples.csv", "curves.jsonl"):
     os.path.exists(f"{LOG}/{v}") and shutil.copyfile(f"{LOG}/{v}", f"{N}/log/{v}")
-for name, text in (
-    ("tool", f'echo "$@" >> {N}/calls\n[ "$1" = settings ] && echo "{{}}"\nexit 0'),
-    ("notify-send", f'echo "$@" >> {N}/notes'),
-):
-    open(f"{N}/bin/{name}", "w").write("#!/bin/sh\n" + text + "\n")
-    os.chmod(f"{N}/bin/{name}", 0o755)
-for v in ("calls", "notes"):
-    open(f"{N}/{v}", "w").close()
-    os.chmod(f"{N}/{v}", 0o666)
+open(f"{N}/bin/tool", "w").write(
+    f'#!/bin/sh\necho "$@" >> {N}/calls\n[ "$1" = settings ] && echo "{{}}"\nexit 0\n'
+)
+os.chmod(f"{N}/bin/tool", 0o755)
+open(f"{N}/calls", "w").close()
+os.chmod(f"{N}/calls", 0o666)
 threading.Thread(target=engine, daemon=True).start()
 env = dict(
     os.environ,
@@ -258,7 +264,6 @@ env = dict(
     BW_TOOL=f"{N}/bin/tool",
     BW_RUN=f"{N}/run",
     BW_LOG=f"{N}/log",
-    BW_SCREENS="/nonexistent",
     PYTHONDONTWRITEBYTECODE="1",
 )
 
@@ -271,88 +276,62 @@ def one():
     return len(windows()) == 1
 
 
-notes = lambda: read(N + "/notes")
-seen = lambda: read(os.environ["XDG_RUNTIME_DIR"] + "/battery-workout-visible")
+opened = lambda: os.path.exists(os.environ["XDG_RUNTIME_DIR"] + "/battery-workout-visible")
 stopped = lambda: "stop" in read(N + "/calls")
-
-
-def foreign(what):
-    s = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus)
-    open(N + "/other.js", "w").write("1;")
-    s.call("loadScript", N + "/other.js", "other") if what else s.call("unloadScript", "other")
-    s.call("start")
-
+titles = lambda: [v["title"] for v in told]
 
 if sys.argv[1] == "1":
-    foreign(True)
     t = run()
     spin(12, one)
-    spin(1.5)
+    spin(1)
     q = windows()
     check(
         "one window with our name, size and focus",
         len(q) == 1
         and q[0]["title"] == "Battery Workout"
-        and q[0]["at"][2:] == [1240, 700]
+        and q[0]["file"] == "battery-workout"
+        and q[0]["size"][0] == 1231
         and q[0]["active"],
         q,
     )
     check("one icon in the tray", len(items) == 1, items)
-    check(
-        "the user's own Konsole state is not touched",
-        not os.path.exists(HOME + "/.local/state/konsolestaterc"),
-    )
-    foreign(False)
-    spin(0.3)  # KWin now has a free number in the middle: a click must still reach the right script
+    check("the installer can tell that the window is open", opened())
     click()
-    spin(1)
-    q = windows()
-    check(
-        "a click on the icon hides the active window", q[0]["small"] and q[0]["hidden"] and seen() == "0", q
-    )
+    spin(4, lambda: not windows())
+    check("a click on the icon hides the active window", not windows() and not opened() and t.poll() is None)
     click()
-    spin(1)
+    spin(5, one)
     q = windows()
-    check(
-        "a click brings it back",
-        not q[0]["small"] and not q[0]["hidden"] and q[0]["active"] and seen() == "1",
-        q,
-    )
+    check("a click brings it back", len(q) == 1 and q[0]["active"] and opened(), q)
+    js("our.forEach(w => { w.frameGeometry = {x: 10, y: 10, width: 1000, height: 600}; }); tell(1)")
+    spin(1)
     js("our.forEach(w => w.closeWindow()); tell(1)")
     spin(5, lambda: not windows())
-    spin(1)
     check(
         "closing removes only the window",
-        not windows() and not inside() and t.poll() is None and len(items) == 1,
+        not windows() and not opened() and t.poll() is None and len(items) == 1,
     )
     check("... and the cycles go on", not stopped())
-    ask("placed", "s", "30,20,1100,640")
-    click()
-    spin(10, one)
-    spin(1.5)
-    q = windows()
-    check("a click opens a new one, in the old place", len(q) == 1 and q[0]["at"] == [30, 20, 1100, 640], q)
-    [os.kill(int(v), signal.SIGTERM) for v in inside()]
-    spin(5, lambda: not windows())
-    check("leaving with Q removes only the window", not windows() and t.poll() is None)
-    r = run()
-    r.wait(10)
-    spin(10, one)
-    spin(1)
-    check("a second start opens the window", one() and len(items) == 1)
-    r = run()
-    r.wait(10)
-    spin(1.5)
-    check("a third start opens no second one", one())
-    # a window that is slow to go must not trip the icon on its way out
-    [os.kill(int(v), signal.SIGSTOP) for v in inside()]
-    check("it answers before it goes", ask("quit"), wrong[-1])
-    spin(9, lambda: t.poll() is not None)
+    check("the menu opens a new one", choose("Открыть"), wrong[-1])
+    spin(6, one)
     spin(0.5)
-    check("leaving from the menu while the window is slow to go", t.poll() == 0, t.poll())
-    [os.kill(int(v), signal.SIGCONT) for v in inside()]
-    spin(4, lambda: not windows() and not inside())
-    check("... no icon, no window, nothing left", not windows() and not inside(), (windows(), inside()))
+    q = windows()
+    check("... in the old size", len(q) == 1 and q[0]["size"] == [1000, 600], q)
+    r = run()
+    r.wait(10)
+    spin(1)
+    check("a second start opens no second one", one() and len(items) == 1 and t.poll() is None)
+    js("our.forEach(w => w.closeWindow()); tell(1)")
+    spin(5, lambda: not windows())
+    r = run()
+    r.wait(10)
+    spin(5, one)
+    check("... but the first one, if there is none", one() and len(items) == 1)
+    check("it answers before it goes", ask("quit"), wrong[-1])
+    spin(5, lambda: t.poll() is not None)
+    check("leaving for good", t.poll() == 0, t.poll())
+    spin(0.5)
+    check("... no icon, no window, nothing left", not windows() and not opened(), windows())
     check("... and the cycles still go on", not stopped())
 else:
     t = run("--tray")
@@ -364,16 +343,20 @@ else:
     r.wait(10)
     spin(1)
     check("a second --tray changes nothing", not windows() and len(items) == 1)
-    check("silent while nothing happens", notes() == "", notes())
+    check("silent while nothing happens", not told, told)
     state.update(phase="unplugged", ac=0, cur=-700)
-    spin(5, notes)
+    spin(5, lambda: told)
     check(
         "tells that the charger is gone, without a sound",
-        "Питание отключено" in notes() and "suppress-sound:true" in notes(),
-        notes(),
+        titles() == ["Питание отключено"] and told[0]["hints"].get("suppress-sound") is True,
+        told,
     )
     spin(4)
-    check("... once", notes().count("Питание отключено") == 1)
+    check("... once", len(told) == 1, told)
+    notes.ActionInvoked.emit(7, "default")
+    spin(6, one)
+    check("a click on it opens the window", one())
+    js("our.forEach(w => w.closeWindow()); tell(1)")
     state.update(phase="charge", ac=1, cur=900)
 
     def stop(why):
@@ -384,32 +367,33 @@ else:
 
     stop("остановлено вручную")
     spin(4)
-    check("silent about a stop by hand", "Циклы остановлены" not in notes())
+    check("silent about a stop by hand", "Циклы остановлены" not in titles(), told)
     stop("батарея нагрелась до 41 °C")
-    spin(5, lambda: "нагрелась" in notes())
-    check("tells about a stop because of trouble", "Батарея нагрелась до 41 °C." in notes(), notes())
-    n = notes()
+    spin(5, lambda: "Циклы остановлены" in titles())
+    check("tells about a stop because of trouble", told[-1]["text"] == "Батарея нагрелась до 41 °C", told)
+    n = len(told)
     os.makedirs(HOME + "/.config", exist_ok=True)
     open(HOME + "/.config/battery-workout.json", "w").write('{"animation": 1, "autostart": 0, "notify": 0}')
     state.update(phase="unplugged", ac=0)
     spin(4)
-    check("no notifications when they are switched off", notes() == n)
+    check("no notifications when they are switched off", len(told) == n, told)
     open(N + "/bin/sudo", "w").write("#!/bin/sh\necho 'Не загружен модуль' >&2\nexit 1\n")
     os.chmod(N + "/bin/sudo", 0o755)
-    ask("toggle")
-    spin(5, lambda: "модуль" in notes())
+    check("the menu has an entry that stops the cycles", choose("Остановить циклы"), wrong[-1])
+    spin(5, lambda: len(told) > n)
     check(
-        "... but why the menu could not stop the cycles is told",
-        "Не удалось остановить циклы" in notes() and "Не загружен модуль" in notes(),
-        notes(),
+        "... and if that does not work out, the reason is told",
+        told[-1]["title"] == "Не удалось остановить циклы" and told[-1]["text"] == "Не загружен модуль",
+        told,
     )
     os.remove(N + "/bin/sudo")
-    click()
-    spin(10, one)
-    spin(1)
-    check("a click opens the window", one())
     os.kill(t.pid, signal.SIGKILL)
-    spin(6, lambda: not windows())
-    check("a crash of the icon leaves no invisible window behind", not windows() and not inside())
+    t.wait()
+    t = run()
+    spin(8, one)
+    check("it starts again after a crash", one())
+    choose("Выход")
+    spin(5, lambda: t.poll() is not None)
+    check("leaving from the menu", t.poll() == 0 and not windows(), t.poll())
     check("the cycles go on", not stopped())
 print("the end", flush=True)
