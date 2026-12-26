@@ -394,6 +394,16 @@ else:
     state.update(phase="unplugged", ac=0)
     spin(4)
     check("no notifications when they are switched off", notes() == n)
+    open(N + "/bin/sudo", "w").write("#!/bin/sh\necho 'Не загружен модуль' >&2\nexit 1\n")
+    os.chmod(N + "/bin/sudo", 0o755)
+    ask("toggle")
+    spin(5, lambda: "модуль" in notes())
+    check(
+        "... but why the menu could not stop the cycles is told",
+        "Остановить не получилось" in notes() and "Не загружен модуль" in notes(),
+        notes(),
+    )
+    os.remove(N + "/bin/sudo")
     click()
     spin(10, one)
     spin(1)

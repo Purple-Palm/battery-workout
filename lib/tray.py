@@ -306,13 +306,24 @@ class App(QObject):
             self.icon.setIcon(picture(col, level, phase))
         self.news(d, phase)
 
+    @pyqtSlot()
     def toggle(self):
-        subprocess.Popen(
-            ["sudo", "-n", TOOL, "stop" if self.state() else "start"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        stop = bool(self.state())
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+
+        def done(code, how):
+            text = bytes(p.readAll()).decode(errors="replace").strip().split("\n")[-1]
+            if code or how == QProcess.ExitStatus.CrashExit:
+                say(
+                    f"{'Остановить' if stop else 'Запустить'} не получилось",
+                    text or "Подробности: battery-workout log",
+                )
+            p.deleteLater()
+            self.refresh()
+
+        p.finished.connect(done)
+        p.start("sudo", ["-n", TOOL, "stop" if stop else "start"])
         QTimer.singleShot(1200, self.refresh)
 
     # ── what is worth a notification ──
