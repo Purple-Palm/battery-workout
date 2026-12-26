@@ -50,7 +50,7 @@ put share/modules.conf /etc/modules-load.d/battery-workout.conf
 
 # ── the program ──
 sudo install -Dm755 -t /usr/local/bin bin/battery-workout bin/battery-workout-app
-put -t $LIB lib/{model,draw,charts,ui,window,tray}.py
+put -t $LIB lib/{model,report,draw,charts,ui,window,tray}.py
 sudo install -Dm755 -t $LIB uninstall.sh
 put -t /etc/systemd/system share/systemd/battery-workout.service share/systemd/battery-normal-mode.service
 sudo systemctl daemon-reload

@@ -1091,7 +1091,7 @@ USAGE = """battery-workout КОМАНДА
   start             запуск циклов в фоновом режиме
   stop              остановка и возврат к обычному режиму
   status            текущее состояние батареи (команда по умолчанию)
-  report            итоги по циклам
+  report [--json]   итоги по циклам; с --json: сведения для отчёта Purple Palm Dev Hub
   analyse           подробный анализ: сопоставимые циклы, тренд, заключение
   log               текстовый журнал
   settings          текущие настройки
@@ -1107,7 +1107,14 @@ def main():
         print(USAGE)
         sys.exit(cmd not in ("help", "-h", "--help"))
     if cmd == "report":
-        report()
+        if "--json" in sys.argv:
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, LIB)
+            from report import collect
+
+            print(json.dumps(collect(LOG, settings())))
+        else:
+            report()
         return
     if cmd == "log":
         print(peek(os.path.join(LOG, "log.txt")) or "Записей нет")

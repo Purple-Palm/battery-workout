@@ -118,6 +118,13 @@ def show():
     win().resize(135 * 9 + 16, 38 * 19 + 16)
 
 
+def tile(w, h):
+    """A desktop with tiles gives the window as many pixels as it likes, whatever the window asks for."""
+    win().width, win().height = lambda: w, lambda: h
+    win().fit()
+    win().frame()
+
+
 def screen():
     return "\n".join("".join(r).rstrip() for r in win().canvas.ch) if win() else ""
 
@@ -180,6 +187,12 @@ def leave():
     spin(3, lambda: not win())
 
 
+def blind():
+    """The program where there is no desktop."""
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")}
+    return subprocess.run([sys.executable, ROOT + "/lib/tray.py"], env=env, capture_output=True, text=True)
+
+
 auto = d + "/home/.config/autostart/battery-workout.desktop"
 marker = d + "/run/battery-workout-visible"
 os.makedirs(d + "/home/.local/state")
@@ -187,6 +200,8 @@ open(d + "/home/.local/state/battery-workout.json", "w").write(
     '{"window": [30, 20, 1100, 640], "verdict": "few"}'
 )
 if half == ["1"]:
+    r = blind()
+    check("in a terminal without a desktop it says so", r.returncode == 1 and "сеансе" in r.stderr, r)
     open(d + "/broken", "w").close()
     t = tray.Tray()
     t.start()
@@ -285,9 +300,14 @@ if half == ["1"]:
     check("a broken record does not close the window", shown("На выполнение циклов это не влияет"), screen())
     key("1")
     check("... and the other screens work", shown("3,940 В"), screen())
-    win().setMinimumSize(0, 0)
-    win().resize(60 * 9 + 16, 20 * 19 + 16)
-    check("a small window says so", shown("Окно слишком маленькое"), screen())
+    tile(60 * 9 + 16, 20 * 19 + 16)
+    check(
+        "a small tile makes the letters small",
+        shown("3,940 В", "Циклы остановлены") and win().canvas.w >= 84 and win().brush.w < 9,
+        screen(),
+    )
+    tile(30 * 9 + 16, 10 * 19 + 16)
+    check("a tiny tile says so", shown("Окно слишком маленькое"), screen())
     leave()
     check("Q on the Russian layout closes the window", not win())
     check("… without stopping anything", "stop" not in called(), called())

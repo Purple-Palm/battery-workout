@@ -209,6 +209,8 @@ def main():
         q.end()
         im.save(sys.argv[-1])
         return
+    if not window.screen():
+        sys.exit("Окно открывается только в графическом сеансе. Команды для терминала: battery-workout help")
     app = QApplication(sys.argv)  # noqa: F841, it has to stay alive
     tray = Tray()
     if tray.desk.first():

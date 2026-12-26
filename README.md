@@ -75,6 +75,10 @@ cd battery-workout
 | `battery-workout log` | текстовый журнал |
 | `battery-workout set имя=число` | изменение настройки, имена выводит `battery-workout settings` |
 
+Battery Workout ничего не отправляет. Если в настройках [Purple Palm Dev Hub](https://github.com/Purple-Palm/Purple-Palm-Dev-Hub)
+включён отчёт «Работа программ», хаб раз в сутки отправляет разработчику вывод команды `battery-workout report --json`:
+данные батареи и службы, настройки, последние циклы и остановки. Серийный номер, имена и адреса в него не входят.
+
 ## Безопасность
 
 Режимы батареи переключает прошивка ноутбука, встроенная защита батареи остаётся включённой. Используются три команды:
@@ -112,6 +116,7 @@ cd battery-workout
 | `lib/ui.py`, `lib/charts.py` | разделы окна и графики |
 | `lib/tray.py` | значок в области уведомлений, меню, уведомления |
 | `lib/model.py` | расчёты и заключение |
+| `lib/report.py` | сведения для отчёта хаба |
 | `lib/window.py`, `lib/draw.py` | общее окно и общий стиль программ, копии из [Purple Palm Dev Hub](https://github.com/Purple-Palm/Purple-Palm-Dev-Hub) без изменений |
 | `share/` | службы, значок, пункт меню, параметры системы |
 | `tests/` | проверки: `python3 tests/run.py`, вместе с установщиком `python3 tests/run.py install` |

@@ -1,8 +1,9 @@
 """The verdict on made-up batteries: it must see a real change and must not see one in noise."""
 
-import contextlib, io, json, os, random, sys, tempfile
+import contextlib, io, json, os, random, subprocess, sys, tempfile, time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/lib")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT + "/lib")
 sys.dont_write_bytecode = True
 import model
 
@@ -223,4 +224,80 @@ say(
     "nothing is recorded, nothing is estimated",
     "недостаточно" in out.getvalue() and "мин" not in out.getvalue(),
 )
+
+
+# ── what the hub gets to know ──
+def told(d):
+    env = dict(os.environ, BW_LOG=d + "/log", BW_SYS=d + "/sys", BW_CONF=d + "/none")
+    env["PATH"] = f"{d}/bin:{env['PATH']}"
+    command = [sys.executable, "-I", ROOT + "/bin/battery-workout", "report", "--json"]
+    return subprocess.run(command, env=env, capture_output=True, text=True)
+
+
+with tempfile.TemporaryDirectory() as d:
+    stop = dict(at="2027-01-02 09:00:00", cycle=0, phase="stop", why="батарея нагрелась до 41 °C")
+    for name, text in {
+        "log/phases.jsonl": "\n".join(map(json.dumps, [*made(12), stop])) + "\n",
+        "log/samples.csv": (
+            f"t,phase\n{time.time() - 60:.0f},idle,0,-7,11900,3940,4100,3860,22,1,1,0,0,1,0,-\n"
+        ),
+        "sys/class/power_supply/BAT1/technology": "Li-ion\n",
+        "sys/class/power_supply/BAT1/charge_full_design": "3420000\n",
+        "sys/class/power_supply/BAT1/serial_number": "SN481516\n",
+        "sys/module/ec_sys/refcnt": "0\n",
+        "bin/systemctl": "#!/bin/sh\necho ActiveState=active\necho NRestarts=2\n",
+    }.items():
+        os.makedirs(os.path.dirname(f"{d}/{name}"), exist_ok=True)
+        with open(f"{d}/{name}", "w") as f:
+            f.write(text)
+    os.chmod(d + "/bin/systemctl", 0o755)
+    p = told(d)
+    r = json.loads(p.stdout or "{}")
+    say(
+        "report --json is one line of JSON, nothing missing",
+        not p.returncode and p.stdout.count("\n") == 1 and len(p.stdout) < 64000 and "faults" not in r,
+        "" if r else p,
+    )
+    say(
+        "… about the battery, but not its serial number",
+        r["battery"] == dict(technology="Li-ion", charge_full_design=3420000) and "481516" not in p.stdout,
+    )
+    say(
+        "… the service, the modules, the settings, the last reading",
+        (
+            r["service"]["battery-workout"],
+            r["modules"],
+            r["settings"]["discharge_to_mv"],
+            r["reading"]["cells"],
+        )
+        == (
+            dict(ActiveState="active", NRestarts="2"),
+            dict(ec_sys=True, acpi_call=False),
+            3300,
+            [3940, 4100, 3860],
+        ),
+    )
+    say(
+        "… and the cycles",
+        (r["result"]["cycles"], r["result"]["verdict"], [*r["cycles"]])
+        == (12, "flat", ["columns", *map(str, range(1, 13))])
+        and dict(zip(r["cycles"]["columns"], r["cycles"]["12"]))["end"] == "3295/3800/3400"
+        and r["stops"] == ["2027-01-02 09:00 батарея нагрелась до 41 °C"]
+        and r["control"]["discharges"] == 12
+        and not r["control"]["discharges_failed"],
+    )
+    with open(d + "/log/phases.jsonl", "a") as f:
+        f.write(json.dumps(dict(at="2027-01-03 09:00:00", cycle=13, phase="discharge", started=True)) + "\n")
+    r = json.loads(told(d).stdout or "{}")
+    say(
+        "a broken record costs only its part",
+        list(r["faults"]) == ["cycles"] and "battery" in r and "stops" in r,
+    )
+    os.remove(d + "/log/phases.jsonl")
+    os.remove(d + "/log/samples.csv")
+    p = told(d)
+    say(
+        "before the first cycle there is a report too",
+        not p.returncode and "faults" not in json.loads(p.stdout),
+    )
 sys.exit(bool(bad))

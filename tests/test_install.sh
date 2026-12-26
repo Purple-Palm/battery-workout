@@ -124,9 +124,12 @@ say "the unit files are sound" quiet chroot "$r" systemd-analyze verify --man=no
 say "sudo still wants a password" refuses "password" user sudo -n true
 say "… but not for this program" quiet user sudo -n /usr/local/bin/battery-workout status
 say "the installed copy is the one from the project" test -z "$(for f in bin/battery-workout bin/battery-workout-app; do
-    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in model draw charts ui window tray; do
+    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in model report draw charts ui window tray; do
     cmp "$r/tmp/project/lib/$f.py" "$r/usr/local/lib/battery-workout/$f.py" 2>&1; done)"
 say "the analysis finds its other half" quiet user battery-workout analyse
+say "the hub gets its report" quiet user sh -c "battery-workout report --json | python3 -m json.tool"
+files >"$t/f3"
+say "… which has left nothing behind" same f2 f3
 say "installs over itself" quiet user /tmp/project/install.sh
 files >"$t/f3"
 say "… and adds nothing" same f2 f3
