@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Battery Workout
+Comment=Разминка аккумулятора: циклы, графики и журнал
+Exec=battery-workout-app
+Icon=batteryworkout
+Terminal=false
+Categories=Utility;System;
+Keywords=battery;батарея;аккумулятор;разминка;

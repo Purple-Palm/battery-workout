@@ -1,0 +1,210 @@
+# SPDX-FileCopyrightText: Andrew Lake <jamboarder@gmail.com>
+# SPDX-FileCopyrightText: Marco Martin <notmart@gmail.com>
+# SPDX-FileCopyrightText: Nate Graham <nate@kde.org>
+# SPDX-FileCopyrightText: Noah Davis <noahadvs@gmail.com>
+# SPDX-FileCopyrightText: Neal Gompa <ngompa@kde.org>
+# SPDX-FileCopyrightText: David Redondo <kde@david-redondo.de>
+# SPDX-FileCopyrightText: Thomas Duckworth <tduck973564@gmail.com>
+# SPDX-License-Identifier: LGPL-2.0-or-later
+
+[ColorEffects:Disabled]
+Color=56,56,56
+ColorAmount=0
+ColorEffect=0
+ContrastAmount=0.65
+ContrastEffect=1
+IntensityAmount=0.1
+IntensityEffect=2
+
+[ColorEffects:Inactive]
+ChangeSelectionColor=true
+Color=112,111,110
+ColorAmount=0.025
+ColorEffect=2
+ContrastAmount=0.1
+ContrastEffect=2
+Enable=false
+IntensityAmount=0
+IntensityEffect=0
+
+[Colors:Button]
+BackgroundAlternate=30,87,116
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:Complementary]
+BackgroundAlternate=30,87,116
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:Header]
+BackgroundAlternate=32,35,38
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:Header][Inactive]
+BackgroundAlternate=41,44,48
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:Selection]
+BackgroundAlternate=30,87,116
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=252,252,252
+ForegroundInactive=161,169,177
+ForegroundLink=253,188,75
+ForegroundNegative=176,55,69
+ForegroundNeutral=198,92,0
+ForegroundNormal=252,252,252
+ForegroundPositive=23,104,57
+ForegroundVisited=155,89,182
+
+[Colors:Tooltip]
+BackgroundAlternate=32,35,38
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:View]
+BackgroundAlternate=29,31,34
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[Colors:Window]
+BackgroundAlternate=41,44,48
+BackgroundNormal=11,14,23
+DecorationFocus=61,174,233
+DecorationHover=61,174,233
+ForegroundActive=61,174,233
+ForegroundInactive=161,169,177
+ForegroundLink=29,153,243
+ForegroundNegative=218,68,83
+ForegroundNeutral=246,116,0
+ForegroundNormal=252,252,252
+ForegroundPositive=39,174,96
+ForegroundVisited=155,89,182
+
+[General]
+ColorScheme=BatteryWorkout
+Name=Battery Workout
+Name[ar]=Battery Workout
+Name[az]=Battery Workout
+Name[bg]=Battery Workout
+Name[bs]=Battery Workout
+Name[ca]=Battery Workout
+Name[ca@valencia]=Battery Workout
+Name[cs]=Battery Workout
+Name[da]=Battery Workout
+Name[de]=Battery Workout
+Name[el]=Battery Workout
+Name[en_GB]=Battery Workout
+Name[eo]=Battery Workout
+Name[es]=Battery Workout
+Name[et]=Battery Workout
+Name[eu]=Battery Workout
+Name[fi]=Battery Workout
+Name[fr]=Battery Workout
+Name[gl]=Battery Workout
+Name[he]=Battery Workout
+Name[hi]=Battery Workout
+Name[hu]=Battery Workout
+Name[ia]=Battery Workout
+Name[id]=Battery Workout
+Name[is]=Battery Workout
+Name[it]=Battery Workout
+Name[ja]=Battery Workout
+Name[ka]=Battery Workout
+Name[ko]=Battery Workout
+Name[lt]=Battery Workout
+Name[lv]=Battery Workout
+Name[nb]=Battery Workout
+Name[nl]=Battery Workout
+Name[nn]=Battery Workout
+Name[pa]=Battery Workout
+Name[pl]=Battery Workout
+Name[pt]=Battery Workout
+Name[pt_BR]=Battery Workout
+Name[ro]=Battery Workout
+Name[ru]=Battery Workout
+Name[sa]=Battery Workout
+Name[sk]=Battery Workout
+Name[sl]=Battery Workout
+Name[sr]=Battery Workout
+Name[sr@ijekavian]=Battery Workout
+Name[sr@ijekavianlatin]=Battery Workout
+Name[sr@latin]=Battery Workout
+Name[sv]=Battery Workout
+Name[ta]=Battery Workout
+Name[tg]=Battery Workout
+Name[tr]=Battery Workout
+Name[ug]=Battery Workout
+Name[uk]=Battery Workout
+Name[zh_CN]=Battery Workout
+Name[zh_TW]=Battery Workout
+shadeSortColumn=true
+
+[KDE]
+contrast=4
+
+[WM]
+activeBackground=11,14,23
+activeBlend=11,14,23
+activeForeground=252,252,252
+inactiveBackground=11,14,23
+inactiveBlend=11,14,23
+inactiveForeground=161,169,177

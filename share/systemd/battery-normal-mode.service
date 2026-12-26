@@ -1,0 +1,12 @@
+[Unit]
+Description=Return the battery to its normal mode (the controller remembers a forced discharge across a restart)
+After=systemd-modules-load.service sys-kernel-debug.mount
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/battery-workout auto
+
+[Install]
+WantedBy=sysinit.target

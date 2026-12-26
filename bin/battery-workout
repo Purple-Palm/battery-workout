@@ -1,0 +1,1142 @@
+#!/usr/bin/python3 -I
+"""battery-workout: charge/discharge cycles for a laptop's battery while the charger stays plugged in.
+
+The laptop's own firmware does the switching (HP WMI command 0x2B, ACPI method SBCO); the battery's protection
+circuit is never bypassed. Whatever happens, the normal mode is restored: on exit, by systemd, and at every boot.
+It works only on the laptops listed in LAPTOPS; on any other one it reads nothing and sends nothing.
+
+It cycles in the background until somebody stops it: it waits while the charger is unplugged and goes on after
+a restart of the laptop. By itself it stops only when something is wrong. Everything is in /var/log/battery-workout:
+  log.txt       what happened, in plain words
+  phases.jsonl  every finished phase with its totals, cell by cell
+  curves.jsonl  every discharge as a curve: seconds, the three cells in mV, mA
+  samples.csv   every single reading, with the controller's raw bytes and what the laptop was doing
+                (load, CPU temperature, backlight)
+The window (battery-workout-app) only shows this and calls start/stop/set; the cycles do not depend on it.
+"""
+
+import glob, json, os, signal, socket, subprocess, sys, time
+
+# Laptops on which the commands below have been checked: maker and board, as DMI names them. On another one the same
+# calls could mean something else.
+LAPTOPS = {("HP", "8332"): "HP Laptop 15-bw0xx"}
+
+EC = "/sys/kernel/debug/ec/ec0/io"
+CALL = "/proc/acpi/call"
+LOG = os.environ.get("BW_LOG", "/var/log/battery-workout")
+RUN = os.environ.get("BW_RUN", "/run/battery-workout")
+CONF = os.environ.get("BW_CONF", "/etc/battery-workout.json")
+# exists while the user wants the cycles, also across a restart
+WANT = os.environ.get("BW_WANT", "/var/lib/battery-workout/wanted")
+HERE = os.path.dirname(os.path.realpath(__file__))
+# model.py: installed or in the project folder
+LIB = HERE + ("/../lib/battery-workout" if os.path.exists(HERE + "/../lib/battery-workout") else "/../lib")
+MODES = {"auto": 0x000, "discharge": 0x200, "hold": 0x500}  # nothing else is ever sent
+
+CELL_LOW = 3300  # mV, under load: end of a discharge (cells are damaged below about 2500-3000)
+# While charging, the battery's own protection holds the fullest cell near 4260 mV with short pauses (measured
+# 2026-12-24; most of the excess over the resting voltage is resistance). These limits are only a backup in case
+# that protection fails.
+CELL_FULL = 4300  # mV, while charging: end of the charge
+CELL_HIGH = 4350  # mV: something is wrong, stop everything
+CELL_REST = 4220  # mV after a rest: a truly overcharged cell, stop everything
+# mV between the cells while charging; under load the measured battery reaches 550 by itself (one strong cell, two weak)
+SPREAD_MAX = 800
+# degrees C; a cycle at this current warms the battery by only a few degrees, so more means trouble
+TEMP_MAX = 40
+TEMP_MIN = 8
+# name: default, lowest, highest. The limits are here, in the root part, so no window can ask for something unsafe.
+SETTINGS = dict(
+    discharge_to_mv=(3300, 3200, 3700),
+    rest_empty_min=(20, 5, 120),
+    rest_full_min=(20, 5, 120),
+    balance_min=(0, 0, 720),
+    cycles=(0, 0, 500),
+    temp_max=(40, 30, 40),
+    siren=(0, 0, 1),
+    resume=(1, 0, 1),
+)
+ALARM = "/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga"
+COLUMNS = (
+    "t,phase,state,current_ma,total_mv,cell1_mv,cell2_mv,cell3_mv,temp_c,gauge_mah,gauge_full_mah,wanted_ma,flags,"
+    "charger,cycle,clock,raw_c1_ea,load1,cpu_c,backlight"
+)
+
+
+def settings():
+    try:
+        with open(CONF) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    return {k: max(lo, min(hi, d[k])) if type(d.get(k)) is int else v for k, (v, lo, hi) in SETTINGS.items()}
+
+
+def put(path, text, sync=False):
+    """Replaces a file in one step, so a reader never sees half of it."""
+    with open(path + ".new", "w") as f:
+        f.write(text)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+    os.chmod(path + ".new", 0o644)
+    os.replace(path + ".new", path)
+
+
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+def append(path, line):
+    with open(path, "a") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def dmi(name):
+    try:
+        with open("/sys/class/dmi/id/" + name) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def stranger():
+    """Why this laptop gets no commands, or None if it is a known one."""
+    if (dmi("sys_vendor"), dmi("board_name")) in LAPTOPS:
+        return None
+    name = " ".join(filter(None, (dmi("product_name"), dmi("board_name") and f"(плата {dmi('board_name')})")))
+    return (
+        f"Этот ноутбук пока не поддерживается: {name or 'модель неизвестна'}. "
+        "Команды батареи проверены только на "
+        + ", ".join(f"{model} (плата {board})" for (_, board), model in LAPTOPS.items())
+        + ". Ничего не отправлено"
+    )
+
+
+class Laptop:
+    """The real embedded controller. There is no such object on a laptop nobody has checked."""
+
+    def __init__(self):
+        if stranger():
+            raise SystemExit(stranger())
+
+    def read(self):
+        with open(EC, "rb", buffering=0) as f:
+            f.seek(0xA3)
+            a = f.read(1)[0]
+            f.seek(0xC1)
+            b = f.read(0x2A)  # 0xC1..0xEA
+        w = lambda o: b[o - 0xC1] | b[o - 0xC0] << 8
+        cur = w(0xD2)
+        cur = cur - 65536 if cur & 0x8000 else cur
+        return dict(
+            t=time.time(),
+            ac=a >> 7 & 1,
+            state=b[0] & 7,
+            remain=w(0xC2),
+            volt=w(0xC6),
+            full=w(0xCC),
+            cur=cur,
+            temp=b[0xD7 - 0xC1],
+            want_ma=w(0xD8),
+            flags=w(0xDE),
+            cells=[w(0xE3), w(0xE5), w(0xE7)],
+            raw=b.hex(),
+            ctx=self.context(),
+        )
+
+    def context(self):
+        """What the laptop itself is doing: it decides how hard the battery has to work."""
+        if time.time() - getattr(self, "ctx_at", 0) > 10:
+            self.ctx_at = time.time()
+            v = []
+            for name, k in (
+                ("/proc/loadavg", 1),
+                (
+                    next(
+                        (
+                            h + "/temp1_input"
+                            for h in glob.glob("/sys/class/hwmon/hwmon*")
+                            if open(h + "/name").read().strip() == "k10temp"
+                        ),
+                        "",
+                    ),
+                    1000,
+                ),
+                ("/sys/class/backlight/amdgpu_bl1/actual_brightness", 1),
+            ):
+                try:
+                    with open(name) as f:
+                        v.append(f"{float(f.read().split()[0]) / k:g}")
+                except (OSError, ValueError):
+                    v.append("")
+            self.ctx = ",".join(v)
+        return self.ctx
+
+    def mode(self, name):
+        with open(CALL, "w") as f:
+            f.write("\\_SB.WMID.SBCO 0x%x" % MODES[name])
+        with open(CALL) as f:
+            r = f.read()
+        if "Error" in r:
+            raise RuntimeError("firmware answered: " + r.strip("\0\n "))
+
+    def alarm(self, volume=1.0, seconds=20):
+        """Sound in the desktop session of the logged-in user, unmuted and loud."""
+        for u in [
+            d for d in os.listdir("/run/user") if d != "0" and os.path.exists(f"/run/user/{d}/pipewire-0")
+        ]:
+            sh = (
+                f"wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume @DEFAULT_AUDIO_SINK@ {volume}; "
+                f"end=$(($(date +%s) + {seconds})); "
+                f"while [ $(date +%s) -lt $end ]; do pw-play {ALARM} || sleep 1; done"
+            )
+            subprocess.Popen(
+                [
+                    "setpriv",
+                    "--reuid",
+                    u,
+                    "--regid",
+                    u,
+                    "--clear-groups",
+                    "env",
+                    f"XDG_RUNTIME_DIR=/run/user/{u}",
+                    "timeout",
+                    str(seconds + 10),
+                    "sh",
+                    "-c",
+                    sh,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def sleep(self, s):
+        time.sleep(s)
+
+    def now(self):
+        return time.time()
+
+
+def plausible(x):
+    return all(1500 < v < 4600 for v in x["cells"]) and 4500 < x["volt"] < 13800 and -40 < x["temp"] < 90
+
+
+def agree(x):
+    return abs(sum(x["cells"]) - x["volt"]) < 400
+
+
+def danger(x, charging):
+    """A reason to stop everything, or None."""
+    if x["temp"] > TEMP_MAX:
+        return f"батарея нагрелась до {x['temp']} °C"
+    if x["temp"] < TEMP_MIN:
+        return f"батарея слишком холодная, {x['temp']} °C"
+    if max(x["cells"]) > CELL_HIGH:
+        return f"ячейка {max(x['cells'])} мВ, выше безопасного"
+    if min(x["cells"]) < 2700:
+        return f"ячейка просела до {min(x['cells'])} мВ"
+    if charging and max(x["cells"]) - min(x["cells"]) > SPREAD_MAX:
+        return f"разбег ячеек {max(x['cells']) - min(x['cells'])} мВ"
+    return None
+
+
+def volts(c):
+    return " / ".join(f"{v / 1000:.3f}" for v in c) + " В"
+
+
+def spread(c):
+    return max(c) - min(c)
+
+
+UNFINISHED = dict(discharge="разряд", charge="заряд", balance="выравнивание", unplugged="работа без зарядки")
+
+
+def describe(r):
+    m = f"{r['seconds'] / 60:.1f} мин" if "seconds" in r else ""
+    p = r["phase"]
+    if r.get("interrupted"):
+        return (
+            f"прервано ({UNFINISHED.get(p, 'отдых')}): {m}"
+            + (f", {r['mah']:.0f} мА·ч" if "mah" in r else "")
+            + f", ячейки {volts(r['cells'])}"
+        )
+    if p == "discharge":
+        return (
+            f"разряд: отдала {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за {m}, {r['why']}; ячейки в начале"
+            f" {volts(r['before'])}, в конце под нагрузкой {volts(r['end'])}"
+            + (f"; сопротивление {' / '.join(f'{o:.2f}' for o in r['ohm'])} Ом" if r.get("ohm") else "")
+            + f"; {r['temp']} °C"
+            + (f"; возвращался на зарядку {r['slips']} раз" if r.get("slips") else "")
+        )
+    if p == "charge":
+        return (
+            f"заряд: приняла {r['mah']:.0f} мА·ч за {m}, {r['why']}; ячейки в конце {volts(r['cells'])}, выше"
+            f" всего было {r['top'] / 1000:.3f} В, пауз {r['pauses']}; {r['temp']} °C"
+        )
+    if p == "balance":
+        return (
+            f"выравнивание {m}: приняла ещё {r['mah']:.0f} мА·ч, ячейки {volts(r['cells'])}, разбег"
+            f" {spread(r['cells'])} мВ; {r['temp']} °C"
+        )
+    if p == "plugged":
+        return f"зарядку вернули; без неё ноутбук проработал {m} и взял из батареи {r['mah']:.0f} мА·ч"
+    if p == "died":
+        return (
+            f"в прошлый раз ноутбук проработал без зарядки {m} и выключился; ячейки перед этим"
+            f" {volts(r['cells'])}"
+        )
+    return (
+        f"отдых {m}: ячейки в покое {volts(r['cells'])}, разбег {spread(r['cells'])} мВ"
+        + (f"; за заряд прибавили {' / '.join(f'{v:+d}' for v in r['gain'])} мВ" if r.get("gain") else "")
+        + f"; {r['temp']} °C"
+    )
+
+
+RESTART = "ноутбук выключают или перезагружают"
+
+
+class Stop(Exception):
+    pass
+
+
+class Unplugged(Stop):
+    pass  # not a reason to end: wait until the charger is back
+
+
+class Danger(Stop):
+    pass  # the battery itself misbehaves: do not charge it, let it cool down
+
+
+def open_samples(p):
+    """Appends; a file written by an older version gets the new header (its lines are simply shorter)."""
+    if os.path.exists(p):
+        with open(p) as f:
+            if f.readline().rstrip("\n") != COLUMNS:
+                with open(p + ".new", "w") as g:
+                    g.write(COLUMNS + "\n")
+                    for line in f:
+                        g.write(line)
+                    g.flush()
+                    os.fsync(g.fileno())
+                os.replace(p + ".new", p)
+    else:
+        put(p, COLUMNS + "\n")
+    return open(p, "a", buffering=1)
+
+
+def tidy(w, limit=40e6):
+    """samples.csv grows by about 5 MB a day; a big one is packed (ten times smaller) and a new one begun.
+    Nothing is thrown away."""
+    p = os.path.join(w.dir, "samples.csv")
+    if os.path.getsize(p) < limit:
+        return
+    old = os.path.join(w.dir, time.strftime("samples-until-%Y-%m-%d-%H%M.csv"))
+    w.samples.close()
+    os.rename(p, old)
+    w.samples = open_samples(p)
+    subprocess.Popen(["nice", "-n", "19", "gzip", old], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def row(x, phase, n, clock):
+    v = [
+        f"{x['t']:.1f}",
+        phase,
+        x["state"],
+        x["cur"],
+        x["volt"],
+        *x["cells"],
+        x["temp"],
+        x["remain"],
+        x["full"],
+    ]
+    v += [x["want_ma"], f"0x{x['flags']:04x}", x["ac"], n, clock, x.get("raw", ""), x.get("ctx", ",,")]
+    return ",".join(map(str, v)) + "\n"
+
+
+class Workout:
+    def __init__(self, hw, log=LOG, state=None, want=None):
+        self.hw = hw
+        self.state = state
+        self.want = want
+        self.curve = None
+        self.finished = 0
+        self.phase = None
+        self.since = hw.now()
+        self.planned = None
+        self.set_up = settings()
+        self.dir = log
+        os.makedirs(log, exist_ok=True)
+        p = os.path.join(log, "samples.csv")
+        self.samples = open_samples(p)
+        self.current = "auto"
+        self.agreed = hw.now()
+        self.n = 0
+        self.part = None
+
+    def clock(self):
+        return time.strftime("%F %T", time.localtime(self.hw.now()))
+
+    def write(self, name, line):
+        append(os.path.join(self.dir, name), line)
+
+    def say(self, text):
+        self.write("log.txt", f"{self.clock()}  {text}")
+        print(text, flush=True)
+
+    def note(self, **r):
+        self.write(
+            "phases.jsonl", json.dumps(dict(dict(at=self.clock(), cycle=self.n), **r), ensure_ascii=False)
+        )
+
+    def done(self, r):
+        self.part = None
+        at = self.clock()
+        self.note(at=at, **r)
+        if r["phase"] == "discharge" and r.get("started") and not r.get("interrupted"):
+            self.finished = self.n
+            self.write("curves.jsonl", json.dumps(dict(at=at, cycle=self.n, curve=self.curve)))
+        self.say((f"Цикл {self.n}, " if self.n else "") + describe(r))
+        return r
+
+    def set(self, m):
+        self.hw.mode(m)
+        self.current = m
+
+    def sample(self, phase, sync=False):
+        for _ in range(5):
+            x = self.hw.read()
+            if plausible(x):
+                break
+            self.hw.sleep(0.5)  # the controller is sometimes read in the middle of an update
+        else:
+            raise Stop("показания батареи не похожи на правду")
+        self.samples.write(row(x, phase, self.n, self.clock()))
+        self.show(x, phase)
+        if sync:
+            os.fsync(self.samples.fileno())  # survives a sudden power-off
+        beat(
+            f"{'цикл %d, ' % self.n if self.n else ''}{phase}: {x['volt'] / 1000:.2f} В, {x['cur']} мА,"
+            f" ячейки {x['cells']}, {x['temp']} °C"
+        )
+        # the controller refreshes its numbers one after another: for some seconds after a jump the cells and the
+        # total do not match
+        if agree(x):
+            self.agreed = x["t"]
+        elif x["t"] - self.agreed > 90:
+            raise Stop("ячейки и общее напряжение не сходятся")
+        return x
+
+    def show(self, x, phase):
+        """The current state for the window; in memory only (/run)."""
+        if phase == "before":
+            return
+        if phase != self.phase:
+            self.phase = phase
+            self.since = x["t"]
+        if self.state:
+            d = {k: v for k, v in x.items() if k not in ("raw", "ctx")}
+            put(
+                self.state,
+                json.dumps(
+                    dict(
+                        d,
+                        phase=phase,
+                        cycle=self.n,
+                        since=self.since,
+                        planned=self.planned,
+                        part=self.part,
+                        settings=self.set_up,
+                    )
+                ),
+            )
+
+    def trouble(self, x, phase, charging=False):
+        """danger(), confirmed by a second reading: a number caught in its update can be wrong by 255 mV."""
+        if not danger(x, charging):
+            return None
+        self.hw.sleep(1)
+        return danger(self.sample(phase), charging)
+
+    def mark(self, discharging):
+        """Written to the disk around every forced discharge. If the laptop dies during one, the next boot knows and
+        does not start the cycles by itself."""
+        if self.want and os.path.exists(self.want):
+            put(self.want, json.dumps(dict(boot=boot_id(), discharging=discharging)), True)
+
+    def mains(self):
+        """Is the charger really there? A single reading can be wrong, so ask for ten seconds."""
+        for _ in range(20):
+            if self.hw.read()["ac"]:
+                return True
+            self.hw.sleep(0.5)
+        return False
+
+    def discharge(self, max_s=6 * 3600, step=2.0, low=None):
+        low = low or self.set_up["discharge_to_mv"]
+        self.planned = None
+        self.curve = []
+        base = self.sample("before", True)
+        os.sync()
+        start = self.hw.now()
+        mah = wh = 0.0
+        last = loaded = None
+        seen = idle = slips = 0
+        why = "время вышло"
+        hot = base["temp"]
+        worst = min(base["cells"])
+        self.part = None
+        self.mark(True)
+        self.set("discharge")
+        try:
+            while self.hw.now() - start < max_s:
+                self.hw.sleep(0.3 if self.hw.now() - start < 15 else step)
+                x = self.sample("discharge", True)
+                out = x["cur"] < 0
+                s = self.hw.now() - start
+                hot = max(hot, x["temp"])
+                if last:
+                    h = (x["t"] - last["t"]) / 3600
+                    mah -= x["cur"] * h
+                    wh -= x["cur"] * x["volt"] / 1e6 * h  # what flows back during a slip is taken off again
+                last = x
+                if not self.curve or s - self.curve[-1][0] >= 10:
+                    self.curve.append([round(s), *x["cells"], -x["cur"]])
+                if out:
+                    seen += 1
+                    idle = 0
+                    worst = min(worst, *x["cells"])
+                    if not loaded and s > 10:
+                        loaded = x
+                else:
+                    idle += 1
+                self.part = dict(phase="discharge", seconds=round(s), mah=round(mah, 1), cells=x["cells"])
+                r = self.trouble(x, "discharge")
+                if r:
+                    why = r
+                    break
+                if min(x["cells"]) <= low:
+                    why = f"слабая ячейка дошла до {low} мВ"
+                    break
+                if not seen and s > 20:
+                    why = "разряд не начался"
+                    break
+                # the controller went back to charging, perhaps because somebody touched the plug: ask again, twice at most
+                if seen and idle * step > 20:
+                    if slips == 2:
+                        why = "контроллер сам вернулся на зарядку"
+                        break
+                    slips += 1
+                    idle = 0
+                    self.set("discharge")
+        finally:
+            self.set("auto")
+            self.mark(False)
+        s = round(self.hw.now() - start)
+        if not self.mains():
+            # looked at only now: during a forced discharge the controller always reports "no charger"
+            why = "зарядка отключена"
+        ohm = (
+            [round((a - b) / -loaded["cur"], 3) for a, b in zip(base["cells"], loaded["cells"])]
+            if loaded and base["cur"] == 0
+            else None
+        )
+        return dict(
+            dict(slips=slips) if slips else {},
+            phase="discharge",
+            seconds=s,
+            mah=round(mah, 1),
+            wh=round(wh, 3),
+            why=why,
+            started=bool(seen),
+            before=base["cells"],
+            loaded=loaded and loaded["cells"],
+            load_ma=loaded and -loaded["cur"],
+            ohm=ohm,
+            end=last["cells"] if last else base["cells"],
+            worst=worst,
+            temp=hot,
+        )
+
+    def rest(self, seconds, name="rest"):
+        """The laptop runs on mains, the battery neither gives nor takes: the cells show their true voltage."""
+        self.set("hold")
+        start = self.hw.now()
+        x = early = None
+        self.planned = seconds
+        self.part = None
+        while self.hw.now() - start < seconds:
+            s = self.hw.now() - start
+            self.hw.sleep(min(2 if s < 120 else 15, max(0.5, seconds - s)))
+            x = self.sample(name)
+            r = self.trouble(x, name)
+            if r:
+                raise Danger(r)
+            if not x["ac"] and not self.mains():
+                raise Unplugged("зарядка отключена")
+            if not early and self.hw.now() - start >= 30:
+                early = x["cells"]
+            self.part = dict(phase=name, seconds=round(self.hw.now() - start), cells=x["cells"])
+        if max(x["cells"]) > CELL_REST:
+            raise Danger(f"ячейка перезаряжена: {max(x['cells'])} мВ в покое")
+        return dict(
+            phase=name,
+            seconds=round(self.hw.now() - start),
+            after_30s=early,
+            cells=x["cells"],
+            temp=x["temp"],
+        )
+
+    def charge(self, start_s=600, max_s=4 * 3600, limit=None):
+        self.set("auto")
+        t0 = self.hw.now()
+        self.planned = None
+        self.part = None
+        mah = 0.0
+        last = quiet = None
+        seen = bad = False
+        top = high = pauses = hot = 0
+        why = "время вышло"
+        flow = 1000.0
+        while self.hw.now() - t0 < max_s:
+            self.hw.sleep(2)
+            x = self.sample("charge")
+            hot = max(hot, x["temp"])
+            if not x["ac"] and not self.mains():
+                raise Unplugged("зарядка отключена")
+            r = self.trouble(x, "charge", True)
+            if r:
+                self.set("hold")
+                why = r
+                bad = True
+                break
+            if x["cur"] > 0:
+                if last:
+                    mah += x["cur"] * (x["t"] - last["t"]) / 3600
+                seen = True
+                quiet = None
+                top = max(top, *x["cells"])
+            else:
+                quiet = quiet or self.hw.now()
+            passed = x["t"] - last["t"] if last else 2
+            flow += (max(0, x["cur"]) - flow) * min(1, passed / 300)  # average of about the last five minutes
+            pauses += bool(last and last["want_ma"] and not x["want_ma"])
+            last = x
+            high = high + 1 if max(x["cells"]) >= CELL_FULL else 0
+            self.part = dict(
+                phase="charge", seconds=round(self.hw.now() - t0), mah=round(mah, 1), cells=x["cells"]
+            )
+            if high >= 4:
+                self.set("hold")
+                why = "самая полная ячейка дошла до предела"
+                break
+            if limit and mah > limit:
+                self.set("hold")
+                why = "приняла намного больше, чем отдала"
+                break
+            if seen and quiet and self.hw.now() - quiet > 180:
+                why = "больше не берёт"
+                break
+            if seen and flow < 50:
+                why = "почти ничего уже не берёт"
+                break  # it goes on and off for a long time; the last drops are not worth hours
+            if not seen and self.hw.now() - t0 > start_s:
+                why = "батарея не принимает заряд"
+                break
+        return dict(
+            phase="charge",
+            seconds=round(self.hw.now() - t0),
+            mah=round(mah, 1),
+            why=why,
+            started=seen,
+            stop=bad,
+            top=top,
+            pauses=pauses,
+            cells=x["cells"],
+            temp=hot,
+        )
+
+    def renew(self):
+        """Settings changed in the window take effect from the next phase."""
+        global TEMP_MAX
+        self.set_up = settings()
+        TEMP_MAX = self.set_up["temp_max"]
+        return self.set_up
+
+    def top_up(self, longest):
+        """Every run starts from a full battery, otherwise its first discharge could not be compared."""
+        c = self.charge(start_s=180, max_s=longest, limit=600)
+        if not c["started"]:
+            c["why"] = "она уже полная"
+        self.done(dict(c, top_up=True))
+        if c["stop"]:
+            raise Danger(c["why"])
+
+    def balance(self, seconds):
+        """Longer on the charger than the charge needs. The strongest cell stops every charge early; staying longer
+        might let the others catch up; whether it really does is what this setting is meant to find out. This is the
+        laptop's normal mode, nothing is forced."""
+        self.set("auto")
+        start = self.hw.now()
+        self.planned = seconds
+        self.part = None
+        mah = 0.0
+        last = x = None
+        top = high = hot = 0
+        while self.hw.now() - start < seconds and high < 4:
+            self.hw.sleep(5)
+            x = self.sample("balance")
+            hot = max(hot, x["temp"])
+            top = max(top, *x["cells"])
+            high = high + 1 if max(x["cells"]) >= CELL_FULL else 0
+            if not x["ac"] and not self.mains():
+                raise Unplugged("зарядка отключена")
+            r = self.trouble(x, "balance", True)
+            if r:
+                raise Danger(r)
+            if last and x["cur"] > 0:
+                mah += x["cur"] * (x["t"] - last["t"]) / 3600
+            last = x
+            self.part = dict(
+                phase="balance", seconds=round(self.hw.now() - start), mah=round(mah, 1), cells=x["cells"]
+            )
+        return dict(
+            phase="balance",
+            seconds=round(self.hw.now() - start),
+            mah=round(mah, 1),
+            top=top,
+            cells=x["cells"],
+            temp=hot,
+        )
+
+    def wait_for_charger(self, step=5):
+        """The laptop lives on its battery until somebody plugs the charger in. Every reading is saved: this is the
+        real test of the battery."""
+        self.set("auto")
+        start = self.hw.now()
+        self.planned = None
+        mah = 0.0
+        last = None
+        there = 0
+        self.note(phase="unplugged", empty=self.empty)
+        self.say("Зарядку отключили. Когда её вернут, циклы продолжатся сами")
+        while there < 3:
+            x = self.sample("unplugged", True)
+            there = there + 1 if x["ac"] else 0
+            if last and x["cur"] < 0:
+                mah += -x["cur"] * (x["t"] - last["t"]) / 3600
+            last = x
+            self.part = dict(
+                phase="unplugged", seconds=round(self.hw.now() - start), mah=round(mah, 1), cells=x["cells"]
+            )
+            self.hw.sleep(step)
+        self.done(dict(self.part, phase="plugged", temp=last["temp"]))
+
+    def last_words(self):
+        """If the laptop died without the charger, samples.csv knows how long it had lasted."""
+        try:
+            with open(os.path.join(self.dir, "phases.jsonl")) as f:
+                r = json.loads(f.readlines()[-1])
+            if r["phase"] != "unplugged" or r.get("interrupted"):
+                return
+            with open(os.path.join(self.dir, "samples.csv"), "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 4000))
+                v = [l.split(",") for l in f.read().decode(errors="replace").split("\n")[1:]]
+            v = [l for l in v if len(l) > 15 and l[1] == "unplugged"][-1]
+            s = round(float(v[0]) - time.mktime(time.strptime(r["at"], "%Y-%m-%d %H:%M:%S")))
+            if 0 < s < 86400:
+                self.done(
+                    dict(phase="died", seconds=s, empty=bool(r.get("empty")), cells=[int(q) for q in v[5:8]])
+                )
+        except (OSError, ValueError, LookupError):
+            pass
+
+    def cycle(self, rest_empty, rest_full, longest_discharge, longest_charge):
+        d = self.done(self.discharge(max_s=longest_discharge))
+        self.empty = True
+        if not d["started"]:
+            raise Stop("разряд не начинается: " + d["why"])
+        if d["why"].startswith(("батарея", "ячейка")):
+            raise Danger(d["why"])
+        if d["why"].startswith("зарядка"):
+            raise Unplugged(d["why"])
+        empty = self.done(self.rest(rest_empty or 60 * self.renew()["rest_empty_min"], "rest_empty"))
+        c = self.done(self.charge(limit=1.5 * d["mah"] + 150, max_s=longest_charge))
+        self.empty = False
+        if c["stop"]:
+            raise Danger(c["why"])
+        if not c["started"]:
+            raise Stop("после разряда батарея не приняла заряд")
+        if self.renew()["balance_min"] and not c["why"].startswith(("самая", "приняла")):
+            self.done(self.balance(60 * self.set_up["balance_min"]))
+        full = self.rest(rest_full or 60 * self.renew()["rest_full_min"], "rest_full")
+        self.done(dict(full, gain=[b - a for a, b in zip(empty["cells"], full["cells"])]))
+        if d["mah"] > self.best * 1.03:
+            self.best = d["mah"]
+            self.stale = 0
+        else:
+            self.stale += 1
+        self.say(
+            f"Цикл {self.n} закончен. Лучший результат пока {self.best:.0f} мА·ч"
+            + (f", без улучшения уже {self.stale} подряд" if self.stale else "")
+        )
+
+    def run(
+        self,
+        cycles=None,
+        rest_first=300,
+        rest_empty=None,
+        rest_full=None,
+        longest_discharge=6 * 3600,
+        longest_charge=4 * 3600,
+        top_up=False,
+        first=1,
+    ):
+        """Cycles until somebody stops it (or for the given number). Without the charger it waits; by itself it ends
+        only when something is wrong."""
+        self.best = self.stale = 0
+        self.empty = False
+        self.last_words()
+        self.note(phase="start", settings=self.renew())
+        self.say("Запуск. Циклы идут, пока их не остановят: battery-workout stop")
+        n = first
+        fresh = True
+        while True:
+            goal = cycles or self.renew()["cycles"]
+            if goal and n >= first + goal:
+                self.n = n - 1
+                raise Stop("все циклы пройдены")
+            try:
+                if fresh:
+                    self.n = 0
+                    if top_up:
+                        self.top_up(longest_charge)
+                    self.empty = False
+                    self.done(self.rest(rest_first, "rest_first"))
+                    fresh = False
+                self.n = n
+                tidy(self)
+                self.cycle(rest_empty, rest_full, longest_discharge, longest_charge)
+            except Unplugged:
+                if self.part:
+                    self.done(dict(self.part, interrupted=True))
+                self.wait_for_charger()
+                fresh = top_up = True
+            if self.finished == n:
+                n += 1
+
+    def stopped(self, why):
+        """Writes down how it ended, with the unfinished phase if there was one."""
+        if self.part:
+            self.done(dict(self.part, interrupted=True))
+        self.note(phase="stop", why=why)
+        self.say("Остановка: " + why)
+        if self.want and why != RESTART and os.path.exists(self.want):
+            os.remove(self.want)
+
+    def cool_down(self, longest=4 * 3600):
+        """After a danger stop: no charging until the battery has been calm for half an hour."""
+        self.set("hold")
+        end = self.hw.now() + longest
+        calm = 0
+        while calm < 1800 and self.hw.now() < end:
+            x = self.sample("cooling")
+            calm = calm + 30 if x["temp"] <= 32 else 0
+            if x["temp"] > TEMP_MAX and settings()["siren"]:
+                self.hw.alarm()  # a hot battery needs a person
+            self.hw.sleep(30)
+
+
+def ready():
+    notify("READY=1")
+
+
+def beat(text):
+    notify("WATCHDOG=1\nSTATUS=" + text)
+
+
+def notify(msg):
+    p = os.environ.get("NOTIFY_SOCKET")
+    if p:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(msg.encode(), "\0" + p[1:] if p[0] == "@" else p)
+
+
+def report(path=None):
+    """The phases put together cycle by cycle."""
+    p = path or os.path.join(LOG, "phases.jsonl")
+    if not os.path.exists(p):
+        print("Записей ещё нет")
+        return
+    cyc = {}
+    run = 0
+    for r in map(json.loads, open(p)):
+        if r["phase"] == "start":
+            run += 1
+            print(f"\nЗапуск {r['at'][:16]}")
+            cyc = {}
+        elif r["phase"] == "stop":
+            print(f"Остановка {r['at'][:16]}: {r['why']}")
+        elif r.get("interrupted"):
+            print(f"  Цикл {r['cycle']}, " + describe(r))
+        elif r["phase"] in ("rest_first", "plugged", "died", "balance") or r.get("top_up"):
+            print("  " + describe(r)[0].upper() + describe(r)[1:])
+        elif r["phase"] == "unplugged":
+            print(f"  {r['at'][11:16]} зарядку отключили")
+        else:
+            cyc[r["phase"]] = r
+            d = cyc.get("discharge")
+            if r["phase"] == "discharge":
+                print(
+                    f"  Цикл {r['cycle']}: отдала {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за"
+                    f" {r['seconds'] / 60:.1f} мин"
+                    + (
+                        f", сопротивление ячеек {' / '.join(f'{o:.2f}' for o in r['ohm'])} Ом"
+                        if r.get("ohm")
+                        else ""
+                    )
+                )
+            if r["phase"] == "charge":
+                print(f"          приняла {r['mah']:.0f} мА·ч за {r['seconds'] / 60:.0f} мин ({r['why']})")
+            if r["phase"] == "rest_empty":
+                print(f"          пустая    {volts(r['cells'])}, разбег {spread(r['cells'])} мВ")
+            if r["phase"] == "rest_full":
+                print(
+                    f"          заряжена  {volts(r['cells'])}, разбег {spread(r['cells'])} мВ, ячейки"
+                    f" прибавили {' / '.join(f'{v:+d}' for v in r['gain'])} мВ"
+                )
+
+
+def next_cycle(path):
+    """Numbers go on after a pause: 1 + the discharges already finished (cycle 0 is a measurement of its own)."""
+    try:
+        with open(path) as f:
+            return 1 + sum(
+                r["phase"] == "discharge" and r["cycle"] > 0 and not r.get("interrupted")
+                for r in map(json.loads, f)
+            )
+    except OSError:
+        return 1
+
+
+def wanted():
+    """systemd asks this before every start of the service. At boot the answer is yes only if the cycles were running
+    before and the laptop did not die during a discharge."""
+    try:
+        with open(WANT) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if d.get("boot") == boot_id():
+        return True
+    if d.get("discharging"):
+        why = "ноутбук выключился посреди разряда, поэтому циклы сами не продолжились"
+    elif not settings()["resume"]:
+        why = "ноутбук перезагрузили"
+    else:
+        put(WANT, json.dumps(dict(boot=boot_id(), discharging=False)), True)
+        return True
+    os.remove(WANT)
+    at = time.strftime("%F %T")
+    append(
+        os.path.join(LOG, "phases.jsonl"),
+        json.dumps(dict(at=at, cycle=0, phase="stop", why=why), ensure_ascii=False),
+    )
+    append(os.path.join(LOG, "log.txt"), f"{at}  Остановка: {why}")
+    return False
+
+
+def active():
+    return subprocess.run(["systemctl", "is-active", "-q", "battery-workout"]).returncode == 0
+
+
+def watch(hw):
+    """For the window while no cycles run: a reading every 2 s as a JSON line; every tenth second also goes into
+    samples.csv. Changes nothing in the battery. Ends when the window goes away or the cycles start."""
+    f = None
+    n = 0
+    try:
+        while n % 5 or not active():
+            x = hw.read()
+            if plausible(x):
+                if n % 5 == 0:
+                    f = f or open_samples(os.path.join(LOG, "samples.csv"))
+                    f.write(row(x, "idle", 0, time.strftime("%F %T")))
+                print(json.dumps({k: v for k, v in x.items() if k not in ("raw", "ctx")}), flush=True)
+            n += 1
+            time.sleep(2)
+    except BrokenPipeError:
+        os._exit(0)
+
+
+def change(pairs):
+    """set name=value ..."""
+    d = settings()
+    for p in pairs:
+        k, _, v = p.partition("=")
+        lo, hi = SETTINGS.get(k, (0, 1, 0))[1:]
+        if not v.isascii() or not v.isdigit() or not lo <= int(v) <= hi:
+            sys.exit(f"не подходит: {p}")
+        d[k] = int(v)
+    put(CONF, json.dumps(d, indent=1) + "\n")
+
+
+def switch(cmd):
+    """start or stop: the wish of the user is written down first, then systemd does it."""
+    os.makedirs(os.path.dirname(WANT), exist_ok=True)
+    was = active()
+    if cmd == "start":
+        was or put(WANT, json.dumps(dict(boot=boot_id(), discharging=False)), True)
+        subprocess.run(["systemctl", "reset-failed", "battery-workout"], stderr=subprocess.DEVNULL)
+    elif os.path.exists(WANT):
+        os.remove(WANT)  # gone before the service ends: that is how it knows that the user has stopped it
+    r = subprocess.run(["systemctl", cmd, "battery-workout"]).returncode
+    if os.path.exists(WANT) and (cmd == "stop" or r and not was):
+        os.remove(WANT)
+    if r:
+        print("Не получилось, подробности: battery-workout log")
+    elif cmd == "start":
+        print("Запущено. Остановить: battery-workout stop")
+    else:
+        print("Остановлено. Итоги: battery-workout report")
+    sys.exit(r)
+
+
+def guardian(limit):
+    """A separate process that restores the normal mode if this one dies or hangs."""
+    r, w = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        os.close(w)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        import select
+
+        select.select([r], [], [], limit)
+        Laptop().mode("auto")
+        os._exit(0)
+    os.close(r)
+    return w
+
+
+USAGE = """battery-workout КОМАНДА
+  start             запустить циклы в фоне
+  stop              остановить, батарея вернётся к обычной зарядке
+  status            что с батареей сейчас (то же самое без команды)
+  report            итоги по циклам
+  analyse           подробный разбор: сравнимые циклы, тренд, вывод
+  log               журнал словами
+  settings          настройки
+  set имя=число ... изменить настройки
+  auto              вернуть батарее обычный режим, если программа не сделала этого сама
+  check             подходит ли этот ноутбук"""
+COMMANDS = "start stop status report analyse log settings set auto check run watch wanted probe".split()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd not in COMMANDS:
+        print(USAGE)
+        sys.exit(cmd not in ("help", "-h", "--help"))
+    if cmd == "report":
+        report()
+        return
+    if cmd == "log":
+        print(open(os.path.join(LOG, "log.txt")).read(), end="")
+        return
+    if cmd == "analyse":
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(LIB, "model.py"), LOG])
+    if cmd == "settings":
+        print(json.dumps(settings()))
+        return
+    if cmd not in ("set", "stop") and stranger():
+        print(stranger(), file=sys.stderr)
+        sys.exit(cmd != "auto")  # "auto" runs at every boot; here it simply has nothing to do
+    if cmd == "check":
+        print("Ноутбук подходит")
+        return
+    if os.geteuid():
+        os.execvp("sudo", ["sudo", "-n", os.path.realpath(__file__), *sys.argv[1:]])
+    if cmd == "set":
+        change(sys.argv[2:])
+        return
+    if cmd == "wanted":
+        sys.exit(not wanted())
+    if cmd in ("start", "stop"):
+        switch(cmd)
+    hw = Laptop()
+    if cmd == "watch":
+        watch(hw)
+        return
+    if cmd == "auto":
+        hw.mode("auto")
+        if os.path.exists(os.path.join(RUN, "state.json")):
+            os.remove(os.path.join(RUN, "state.json"))
+        print("обычный режим")
+        return
+    if cmd == "status":
+        x = hw.read()
+        c = x["cells"]
+        on = active()
+        print(
+            ("Циклы идут. " if on else "Циклы не запущены. ")
+            + f"{x['volt'] / 1000:.2f} В, ток {x['cur']} мА, ячейки {c[0]} / {c[1]} / {c[2]} мВ (разбег"
+            f" {spread(c)}), {x['temp']} °C, контроллер считает {x['remain']} мА·ч"
+        )
+        return
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    os.makedirs(RUN, exist_ok=True)
+    w = Workout(
+        hw,
+        state=os.path.join(RUN, "state.json") if cmd == "run" else None,
+        want=WANT if cmd == "run" else None,
+    )
+    if cmd == "probe":
+        s = float(sys.argv[2]) if len(sys.argv) > 2 else 8
+        guardian(s + 10)
+        print(json.dumps(w.discharge(max_s=s, step=0.5), ensure_ascii=False))
+        return
+    if cmd == "run":
+        # on battery KDE would suspend an idle laptop; ends together with this program
+        inhibit = subprocess.Popen([
+            "systemd-inhibit",
+            "--what=sleep:idle:handle-lid-switch",
+            "--who=battery-workout",
+            "--why=Battery cycle is running",
+            "sleep",
+            "infinity",
+        ])
+        ready()
+        n = next((int(v) for v in sys.argv[2:] if v.isdigit()), None)
+        short = (
+            dict(rest_first=20, rest_empty=40, rest_full=40, longest_discharge=60, longest_charge=60)
+            if "test" in sys.argv
+            else {}
+        )
+        try:
+            w.run(n, top_up=True, first=next_cycle(os.path.join(LOG, "phases.jsonl")), **short)
+        except SystemExit:
+            w.stopped(RESTART if os.path.exists(WANT) else "остановлено вручную")
+            raise
+        except Stop as e:
+            w.stopped(str(e))
+            if isinstance(e, Danger):
+                w.cool_down()
+        except Exception as e:
+            w.want = None
+            w.stopped(f"ошибка программы: {e!r}")
+            raise  # systemd starts it again a minute later, three times an hour at most
+        finally:
+            w.set("auto")
+            inhibit.terminate()
+            os.path.exists(w.state) and os.remove(w.state)
+        return
+
+
+if __name__ == "__main__":
+    main()

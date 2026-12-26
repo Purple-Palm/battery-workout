@@ -1,0 +1,20 @@
+[Unit]
+Description=Battery charge/discharge cycles in the background
+After=battery-normal-mode.service
+StartLimitIntervalSec=3600
+StartLimitBurst=4
+
+[Service]
+Type=notify
+NotifyAccess=all
+# at boot: only if the cycles were running before and the user has not stopped them
+ExecCondition=/usr/local/bin/battery-workout wanted
+ExecStart=/usr/local/bin/battery-workout run
+ExecStopPost=/usr/local/bin/battery-workout auto
+Restart=on-failure
+RestartSec=60
+WatchdogSec=45
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
