@@ -219,5 +219,8 @@ with tempfile.TemporaryDirectory() as d:
     sys.argv = ["model.py", d + "/none"]
     with contextlib.redirect_stdout(io.StringIO()) as out:
         model.main()
-say("nothing is recorded, nothing is estimated", "ещё нет" in out.getvalue() and "мин" not in out.getvalue())
+say(
+    "nothing is recorded, nothing is estimated",
+    "недостаточно" in out.getvalue() and "мин" not in out.getvalue(),
+)
 sys.exit(bool(bad))

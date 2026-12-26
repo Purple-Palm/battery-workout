@@ -369,11 +369,11 @@ else:
     spin(5, notes)
     check(
         "tells that the charger is gone, without a sound",
-        "Зарядку отключили" in notes() and "suppress-sound:true" in notes(),
+        "Питание отключено" in notes() and "suppress-sound:true" in notes(),
         notes(),
     )
     spin(4)
-    check("... once", notes().count("Зарядку") == 1)
+    check("... once", notes().count("Питание отключено") == 1)
     state.update(phase="charge", ac=1, cur=900)
 
     def stop(why):
@@ -384,7 +384,7 @@ else:
 
     stop("остановлено вручную")
     spin(4)
-    check("silent about a stop by hand", "остановились" not in notes())
+    check("silent about a stop by hand", "Циклы остановлены" not in notes())
     stop("батарея нагрелась до 41 °C")
     spin(5, lambda: "нагрелась" in notes())
     check("tells about a stop because of trouble", "Батарея нагрелась до 41 °C." in notes(), notes())
@@ -400,7 +400,7 @@ else:
     spin(5, lambda: "модуль" in notes())
     check(
         "... but why the menu could not stop the cycles is told",
-        "Остановить не получилось" in notes() and "Не загружен модуль" in notes(),
+        "Не удалось остановить циклы" in notes() and "Не загружен модуль" in notes(),
         notes(),
     )
     os.remove(N + "/bin/sudo")

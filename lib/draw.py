@@ -1,8 +1,8 @@
 """Drawing in the terminal: colours, a canvas of cells, half-cell pixels, charts, the battery itself.
 Nothing here knows where the numbers come from.
 
-A cell is about twice as tall as wide, so '▀' with two colours gives two nearly square pixels: the big digits are made of them.
-The battery is built of '▁▂▃▄▅▆▇', eighths of a row: sharp, and exact enough to be read like a gauge.
+A cell is about twice as tall as wide, so '▀' with two colours gives two nearly square pixels: the big digits and the shades of
+the battery are made of them. Its levels end in '▁▂▃▄▅▆▇', eighths of a row: exact enough to be read like a gauge.
 """
 
 import math
@@ -81,6 +81,7 @@ class Canvas:
         self.bg = [[BG] * w for _ in range(self.h)]
         self.bd = [[False] * w for _ in range(self.h)]
         self.hits = []
+        self.quiet = []  # charts, (x, y, w, h): a star in there would look like a reading
 
     def snap(self):
         return [
@@ -124,6 +125,45 @@ class Canvas:
         self.put(x, y, "▗" + "▄" * (w - 2) + "▖", col)
         self.fill(x, y + 1, w, h - 2, col)
         self.put(x, y + h - 1, "▝" + "▀" * (w - 2) + "▘", col)
+
+    def card(self, x, y, w, h, col=None, hot=False):
+        """A plate for one value; the chosen one has a tint of its colour and a bright left edge."""
+        self.panel(x, y, w, h, lerp(PANEL, col, 0.2) if col else PANEL2 if hot else PANEL)
+        for j in range(y + 1, y + h - 1):
+            if col:
+                self.put(x, j, "▌", col)
+
+    def frame(self, x, y, w, h, col, bg=None, title="", tint=WHITE):
+        """A thin border with round corners, filled if there is a `bg`; the title stands in its upper line."""
+        if bg:
+            self.fill(x, y, w, h, bg)
+        self.put(x, y, "╭" + "─" * (w - 2) + "╮", col)
+        self.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", col)
+        for j in range(y + 1, y + h - 1):
+            self.put(x, j, "│", col)
+            self.put(x + w - 1, j, "│", col)
+        if title:
+            self.put(x + 2, y, f" {title} ", tint, bold=True)
+
+    def heading(self, x, y, w, text, ramp=None, note=""):
+        """The name of a section in capitals, a thin line to the right edge, and a short note at its end."""
+        self.sweep(x, y, text.upper(), ramp or ARCH, 0, 60)
+        a = x + len(text) + 1
+        b = x + w - (len(note) + 1 if note else 0)
+        self.put(a, y, "─" * (b - a), FAINT)
+        self.right(x + w, y, note, MUTED)
+
+    def pill(self, x, y, w, ramp=None, k=0.46):
+        """The band of the selected row: a bright left edge, and a gradient that melts away on its last ten cells."""
+        ramp = ramp or ARCH
+        for i in range(w):
+            self.put(
+                x + i,
+                y,
+                " ",
+                bg=lerp(BG, ramp(i / w * 0.6), k * (0.12 + 0.88 * min(1, (w - i) / 10) ** 1.5)),
+            )
+        self.put(x, y, "▌", ramp(0))
 
     def badge(self, x, y, text, col, bg=None, k=0.24):
         """A pill; returns the column after it."""
@@ -308,25 +348,31 @@ def bins(pts, x0, x1, n):
 
 
 def under(c, x, y, w, h, pts, col, lo, hi, x0, x1, k=0.30):
-    """A soft glow below a line: the closer to the line, the brighter."""
+    """A soft glow below a line, in steps of half a row: the closer to the line, the brighter."""
     if len(pts) < 2:
         return
     j = 0
-    for i in range(w):
-        q = x0 + (x1 - x0) * (i + 0.5) / w
+    for i in range(x, x + w):
+        q = x0 + (x1 - x0) * (i - x + 0.5) / w
         while j < len(pts) - 2 and pts[j + 1][0] < q:
             j += 1
         (ax, ay), (bx, by) = pts[j], pts[j + 1]
         if ay is None or by is None or q < ax or q > bx:
             continue
         v = ay + (by - ay) * (q - ax) / ((bx - ax) or 1)
-        r = (hi - v) / (hi - lo) * h
-        for yy in range(max(0, int(r)), h):
-            c.bg[y + yy][x + i] = lerp(
-                c.bg[y + yy][x + i],
-                col,
-                k * min(1, yy + 1 - r) * min(1, max(0, 1 - (yy - r) / (h - r + 0.5))) ** 1.6,
-            )
+        top = (hi - v) / (hi - lo) * h * 2
+        glow = (
+            lambda e: k
+            * min(1, max(0, e + 1 - top))
+            * min(1, max(0, 1 - (e - top) / (h * 2 - top + 1))) ** 1.6
+        )
+        for r in range(max(0, int(top) // 2), h):
+            back = c.bg[y + r][i]
+            high, low = lerp(back, col, glow(r * 2)), lerp(back, col, glow(r * 2 + 1))
+            c.bg[y + r][i] = low
+            if c.ch[y + r][i] == " ":
+                c.ch[y + r][i] = "▀"
+                c.fg[y + r][i] = high
 
 
 def spark(c, x, y, w, vals, col, h=1):
@@ -341,10 +387,10 @@ def spark(c, x, y, w, vals, col, h=1):
 
 # ── the battery ──
 def battery(c, x, y, h, tw, cells, foot, wall, beat=0, way=0):
-    """Cells side by side in a sharp case, `h` rows high with `foot` free rows for text at the bottom; the cap sticks out
+    """Cells side by side in a thin case, `h` rows high with `foot` free rows for text at the bottom; the cap sticks out
     one row above. Returns the width.
-    cells: (how full, what will stay inside, colour), 0..1, each a column `tw` wide. Bright is what it will still give,
-    dim is what stays inside. Edges are exact to an eighth of a row.
+    cells: (how full, what will stay inside, colour), 0..1, each a column `tw` wide. What it will still give shines, most
+    of all at the surface; what stays inside is dim. Edges are exact to an eighth of a row.
     way: 1 charging, -1 giving, 0 at rest; beat: the step of the light that runs along with the current.
     """
     W = len(cells) * (tw + 1) + 3
@@ -352,108 +398,76 @@ def battery(c, x, y, h, tw, cells, foot, wall, beat=0, way=0):
     cap = W // 4
     cap += (W - cap) % 2
     mid = x + (W - cap) // 2
-    c.put(x, y, "┏" + "━" * (W - 2) + "┓", wall)
-    c.put(x, y + h - 1, "┗" + "━" * (W - 2) + "┛", wall)
-    c.put(mid, y - 1, "▄" * cap, wall)
-    c.put(mid, y, "▀" * cap, wall)
-    for j in range(1, h - 1):
-        c.put(x, y + j, "┃", wall)
-        c.put(x + W - 1, y + j, "┃", wall)
-    head = beat % (N + 5) if way > 0 else N + 4 - beat % (N + 5)
+    c.frame(x, y, W, h, wall)
+    c.put(mid, y - 1, "╭" + "─" * (cap - 2) + "╮", wall)
+    c.put(mid, y, "┴" + "─" * (cap - 2) + "┴", wall)
+    head = beat % (N * 2 + 12)  # in half rows, like the shades
+    head = head if way > 0 else N * 2 + 11 - head
     for n, (v, low, col) in enumerate(cells):
         q = x + 2 + n * (tw + 1)
         top = max(1, min(N * 8, round(v * N * 8)))
         cut = min(top, round(low * N * 8))
         slot = lerp(BG, col, 0.09)
+
+        def tone(e):
+            """The colour `e` eighths of a row above the bottom."""
+            if e >= top:
+                return slot
+            late = (head - e // 4) * way
+            lit = 1 - late / 6 if way and 0 <= late < 6 else 0
+            if e < cut:
+                return lerp(BG, col, 0.19 + 0.21 * e / cut + 0.22 * lit)
+            return lerp(lerp(BG, col, 1 - 0.38 * min(1, (top - e) / 56)), WHITE, 0.45 * lit)
+
         for r in range(N):
             t = min(8, max(0, top - r * 8))
-            k = min(t, max(0, cut - r * 8))
-            lit = {0: 1, 1: 0.55, 2: 0.2}.get((head - r) * way, 0) if way else 0
-            hot = lerp(col, WHITE, 0.5 * lit)
-            cold = lerp(BG, col, 0.42 + 0.3 * lit)
-            seg = 7 + (r == N - 1)  # a thin line between the segments, none above the last one
-            if not t:
-                f, b, ch = slot, BG, seg  # an empty segment
-            elif k == t:
-                f, b, ch = (cold, BG, seg) if t == 8 else (cold, slot, t)
-            elif not k or k <= 8 - t:
-                # three colours do not fit into one row: the nearer edge gives way
-                f, b, ch = (hot, BG, seg) if t == 8 else (hot, slot, t)
+            k = min(8, max(0, cut - r * 8))
+            if 0 < t < 8 and not (0 < k < t and k > 8 - t):  # the surface
+                f, b, ch = tone(top - 1), slot, 0x2580 + t
+            elif 0 < k < 8 and k < t:  # where the rest begins that stays inside
+                f, b, ch = tone(cut - 1), tone(cut), 0x2580 + k
             else:
-                f, b, ch = cold, hot, k
-            c.put(q, y + N - r, chr(0x2580 + ch) * tw, f, b)
+                f, b, ch = tone(r * 8 + 6), tone(r * 8 + 2), 0x2580
+            c.put(q, y + N - r, chr(ch) * tw, f, b)
         r = (top + 7) // 8
         text = f"{v * 100:.0f} %"
-        inside = r >= N  # the number stands on the level, or in it when there is no room above
-        if inside:
-            r = N - 2
-            solid = cut <= r * 8
-            c.center(
-                y + N - r,
-                text,
-                BG if solid else WHITE,
-                q,
-                tw,
-                bold=True,
-                bg=col if solid else lerp(BG, col, 0.42),
-            )
-        else:
+        if r < N:  # the number stands on the level, or in it when there is no room above
             c.put(q, y + N - r, " " * tw, slot, slot)
-            c.center(y + N - r, text, WHITE, q, tw, bold=True, bg=slot)
+            c.center(y + N - r, text, WHITE, q, tw, bold=True)
+        else:
+            r = N - 2
+            c.put(q, y + N - r, " " * tw, slot, tone(r * 8 + 4))
+            c.center(y + N - r, text, BG if cut <= r * 8 else WHITE, q, tw, bold=True)
     return W
 
 
-def stars(c, t, y0, y1, seed=7, n=70):
-    """A quiet sky in the empty places, two columns away from anything drawn."""
-    for i in range(n):
+# ── behind everything ──
+def sky(c, t, ramp, y0, y1, k=1.0, waves=2, n=110, seed=7):
+    """Slow stars, and thin waves along the bottom edge. Drawn last, into cells two columns away from anything else, so
+    that no star is read as punctuation; `k` fades them in and out."""
+    dots = []
+    for i in range(min(n, c.w * c.h // 36)):
         q = math.sin(i * 127.1 + seed) * 43758.5453
         r = math.sin(i * 311.7 + seed) * 24634.6345
         sx = q - math.floor(q)
         sy = r - math.floor(r)
+        ch = "···∙∙·•✦"[i % 8]
         x = int(((sx - t * (0.0012 + i % 5 * 0.0009)) % 1) * c.w) % c.w
-        y = y0 + int(sy * (y1 - y0))
-        if not 0 <= y < c.h:
+        glow = (0.16 if ch in "·∙" else 0.26) * (0.55 + 0.45 * math.sin(t * 1.3 + i))
+        dots.append((x, y0 + int(sy * (y1 - y0)), ch, lerp(BG, ramp(sx), k * glow)))
+    for j, (high, width, way) in enumerate(((1.3, 0.045, 0.55), (0.9, 0.07, -0.4))[:waves]):
+        for x in range(c.w):
+            y = c.h - 4.5 - j
+            y -= math.sin(x * width + t * way + j * 2) * high + math.sin(x * width * 0.37 - t * 0.3) * 0.6
+            glow = 0.16 + 0.07 * math.sin(x * 0.05 + t)
+            col = lerp(BG, ramp(x / c.w * 0.8 + t * 0.03 + j * 0.3), k * glow)
+            dots.append((x, math.floor(y), "▔─▁"[int(y % 1 * 3)], col))
+    free = []
+    for x, y, ch, col in dots:
+        if not y0 <= y < y1 or any(a <= x < a + w and b <= y < b + h for a, b, w, h in c.quiet):
             continue
-        ch = c.ch[y]
-        bg = c.bg[y]
-        if all(ch[k] == " " and bg[k] is BG for k in range(max(0, x - 2), min(c.w, x + 3))):
-            c.put(
-                x,
-                y,
-                "·" if i % 7 else "✦",
-                lerp(BG, ARCH(sx), (0.16 if i % 7 else 0.24) * (0.55 + 0.45 * math.sin(t * 1.3 + i))),
-            )
-
-
-def aurora(c, t, k=1.0, rows=8):
-    """A soft light that breathes along the bottom edge, behind everything else."""
-    for x in range(c.w):
-        top = (
-            rows
-            * 2
-            * (
-                0.30
-                + 0.42 * (0.5 + 0.5 * math.sin(x * 0.045 + t * 0.33))
-                + 0.28 * (0.5 + 0.5 * math.sin(x * 0.021 - t * 0.21 + 2))
-            )
-        )
-        col = ARCH(x / c.w * 0.8 + t * 0.02)
-        side = min(1, (x + 1) / 12, (c.w - x) / 12)
-        tint = [
-            (
-                lerp(BG, col, 0.24 * k * side * min(1, (j + 1) / 5) * (1 - (j + 0.5) / top) ** 1.4)
-                if j < top - 0.5
-                else BG
-            )
-            for j in range(rows * 2)
-        ]  # fades towards the edges too
-        for r in range(rows):
-            y = c.h - 1 - r
-            low, high = tint[r * 2], tint[r * 2 + 1]
-            if y < 0 or c.bg[y][x] is not BG or low is BG and high is BG:
-                continue
-            if c.ch[y][x] == " ":
-                c.ch[y][x] = "▀"
-                c.fg[y][x] = high
-                c.bd[y][x] = False
-            c.bg[y][x] = low
+        near = range(max(0, x - 2), min(c.w, x + 3))
+        if all(c.ch[y][i] == " " and c.bg[y][i] is BG for i in near):
+            free.append((x, y, ch, col))
+    for x, y, ch, col in free:
+        c.put(x, y, ch, col)

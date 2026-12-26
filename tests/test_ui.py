@@ -132,19 +132,21 @@ if half == ["1"]:
         and "91 %" in t
         and "66 %" in t
         and "Обычный режим" in t
-        and "без зарядки" in t
+        and "автономной работы" in t
         and "Запустить" in t,
     )
     p.send("\x1b[<35;10;10M")
     t = shown()
-    check("the mouse on a cell tells more about it", "Ячейка 1" in t and "слабая" in t and "200 мОм" in t)
+    check(
+        "the mouse on a cell tells more about it", "Ячейка 1" in t and "Слабая ячейка" in t and "200 мОм" in t
+    )
     p.send("\x1b[<0;40;10M\x1b[<0;40;10m")
     shown(0.4)
     p.send("\x1b[<35;110;1M")
     shown(0.3)
     p.send("2")
     t = shown(1.2)
-    check("charts: a clear rise is recognised", "становится лучше" in t)
+    check("charts: a clear rise is recognised", "улучшается" in t)
     p.send("\x1b[A")
     t = shown()
     check("discharge curves", "лучший" in t)
@@ -188,13 +190,15 @@ if half == ["1"]:
     )
     p.send("5")
     t = shown(1.6)
-    check("a broken record does not close the window", p.isalive() and "На циклы это не влияет" in t)
+    check(
+        "a broken record does not close the window", p.isalive() and "На выполнение циклов это не влияет" in t
+    )
     p.send("1")
     t = shown(1)
     check("... and the other screens work", "3,940 В" in t)
     p.setwinsize(20, 60)
     t = shown(1)
-    check("a small window says so", "побольше" in t)
+    check("a small window says so", "Окно слишком маленькое" in t)
     p.setwinsize(40, 150)
     shown(0.5)
     p.send("й")
@@ -242,15 +246,15 @@ else:
     )
     state.update(phase="discharge", cur=-530, since=time.time())
     t = shown(1.8)
-    check("the phase changes by itself", "Разряд" in t and "живёт от батареи" in t)
+    check("the phase changes by itself", "Разряд" in t and "работает от батареи" in t)
     open(d + "/log/phases.jsonl", "a").write(
         "\n" + json.dumps(dict(rows[1], at="2026-12-26 20:00:00", cycle=15, mah=140)) + "\n"
     )
     t = shown(2.2)
-    check("a finished discharge is announced", "Разряд закончен: 140 мА·ч" in t)
+    check("a finished discharge is announced", "Разряд завершён: 140 мА·ч" in t)
     state.update(phase="unplugged", ac=0, cur=-700)
     t = shown(1.8)
-    check("without the charger", "жду зарядку" in t)
+    check("without the charger", "ожидание питания" in t)
     open(d + "/run/battery-workout-visible", "w").write("0")
     shown(1)
     n = len(shown(1.5))
@@ -275,7 +279,7 @@ else:
     p.send(" ")
     shown(0.8)
     check("space starts them", "start" in called())
-    check("... but it does not claim that they run when they do not", "Циклы пока не идут" in shown(9))
+    check("... but it does not claim that they run when they do not", "Циклы не выполняются" in shown(9))
     p.close(force=False)
     time.sleep(0.3)
     check("closing the terminal ends the program", not p.isalive())

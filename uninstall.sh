@@ -18,20 +18,20 @@ main() { # read as a whole before it starts: it removes its own installed copy
     '') ;;
     --purge) purge=1 ;;
     *)
-        echo "uninstall.sh           удалить программу, журнал и настройки оставить"
-        echo "uninstall.sh --purge   удалить вместе с журналом и настройками"
+        echo "uninstall.sh           удаление программы, журнал и настройки сохраняются"
+        echo "uninstall.sh --purge   удаление вместе с журналом и настройками"
         [[ $1 == -h || $1 == --help ]]
         exit
         ;;
     esac
-    ((EUID)) || die "Запустите от своего пользователя, без sudo: пароль скрипт спросит сам."
+    ((EUID)) || die "Запустите скрипт от имени обычного пользователя, без sudo. Пароль будет запрошен при необходимости."
 
     # ── the battery first ──
     if [[ -x $TOOL ]]; then
         sudo modprobe -a acpi_call 2>/dev/null || true
-        sudo $TOOL stop >/dev/null || die "Циклы не остановились, поэтому ничего не удалено."
+        sudo $TOOL stop >/dev/null || die "Не удалось остановить циклы, ничего не удалено."
         sudo $TOOL auto >/dev/null ||
-            die "Не удалось вернуть батарее обычный режим, поэтому ничего не удалено. Нужен модуль ядра acpi_call."
+            die "Не удалось восстановить обычный режим батареи, ничего не удалено. Требуется модуль ядра acpi_call."
     fi
     busctl --user call $APP /app $APP quit &>/dev/null || true # the icon and its window
 
@@ -60,13 +60,13 @@ main() { # read as a whole before it starts: it removes its own installed copy
     if [[ $purge ]]; then
         sudo rm -rf /var/log/battery-workout /var/lib/battery-workout /etc/battery-workout.json
         rm -f ~/.config/battery-workout.json ~/.local/state/battery-workout.json
-        echo "Battery Workout удалён вместе с журналом и настройками. Батарея заряжается как обычно."
+        echo "Battery Workout удалён вместе с журналом и настройками. Восстановлен обычный режим батареи."
     else
         sudo rmdir /var/lib/battery-workout 2>/dev/null || true
-        echo "Battery Workout удалён. Батарея заряжается как обычно."
-        echo "Журнал остался в /var/log/battery-workout, настройки в /etc/battery-workout.json и ~/.config/battery-workout.json."
+        echo "Battery Workout удалён. Восстановлен обычный режим батареи."
+        echo "Сохранены журнал (/var/log/battery-workout) и настройки (/etc/battery-workout.json, ~/.config/battery-workout.json)."
     fi
-    echo "Пакеты остались, ими могут пользоваться другие программы: konsole python-pyqt6 qt6-svg libnotify acpi_call."
+    echo "Пакеты сохранены, они могут использоваться другими программами: konsole python-pyqt6 qt6-svg libnotify acpi_call."
 }
 
 main "$@"

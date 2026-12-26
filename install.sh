@@ -16,8 +16,8 @@ die() {
 }
 put() { sudo install -Dm644 "$@"; }
 
-((EUID)) || die "Запустите от своего пользователя, без sudo: пароль установщик спросит сам."
-command -v pacman >/dev/null || die "Пока поддерживается только Arch Linux."
+((EUID)) || die "Запустите установщик от имени обычного пользователя, без sudo. Пароль будет запрошен при необходимости."
+command -v pacman >/dev/null || die "Поддерживается только Arch Linux."
 
 # ── is it a laptop whose battery commands are known? ──
 command -v python3 >/dev/null || sudo pacman -S --needed --noconfirm python
@@ -35,13 +35,13 @@ fi
 mapfile -t missing < <(pacman -T "${packages[@]}")
 if ((${#missing[@]})); then
     sudo pacman -S --needed --noconfirm "${missing[@]}" ||
-        die "Пакеты не поставились. Обновите систему (sudo pacman -Syu) и запустите установщик ещё раз."
+        die "Не удалось установить пакеты. Обновите систему (sudo pacman -Syu) и запустите установщик повторно."
 fi
-python3 -B lib/ui.py --self-test >/dev/null || die "Проверка программы не прошла, поэтому ничего не установлено."
+python3 -B lib/ui.py --self-test >/dev/null || die "Самопроверка программы завершилась с ошибкой. Установка отменена."
 
 # ── kernel modules: ec_sys reads the battery controller, acpi_call talks to the firmware ──
 sudo modprobe -a ec_sys acpi_call ||
-    die "Не загрузились модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузитесь и повторите."
+    die "Не удалось загрузить модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузите ноутбук и повторите."
 put share/modules.conf /etc/modules-load.d/battery-workout.conf
 
 # ── the program ──
@@ -64,7 +64,7 @@ fi
 if ! sudo -kn true 2>/dev/null; then
     rule=$(mktemp)
     echo "$(id -un) ALL=(root) NOPASSWD: /usr/local/bin/battery-workout" >"$rule"
-    sudo visudo -cqf "$rule" || die "Не получилось составить правило для sudo."
+    sudo visudo -cqf "$rule" || die "Не удалось создать правило sudo."
     sudo install -Dm440 "$rule" /etc/sudoers.d/zz-battery-workout
     rm "$rule"
 fi
@@ -96,4 +96,4 @@ if running; then
 fi
 
 battery-workout status
-echo "Готово: Battery Workout в меню программ. Удалить: $LIB/uninstall.sh"
+echo "Установка завершена. Battery Workout добавлен в меню приложений. Удаление: $LIB/uninstall.sh"

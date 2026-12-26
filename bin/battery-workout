@@ -141,10 +141,10 @@ def stranger():
         return None
     name = " ".join(filter(None, (dmi("product_name"), dmi("board_name") and f"(плата {dmi('board_name')})")))
     return (
-        f"Этот ноутбук пока не поддерживается: {name or 'модель неизвестна'}. "
-        "Команды батареи проверены только на "
+        f"Модель ноутбука не поддерживается: {name or 'не определена'}. "
+        "Управление батареей проверено только на "
         + ", ".join(f"{model} (плата {board})" for (_, board), model in LAPTOPS.items())
-        + ". Ничего не отправлено"
+        + ". Команды не отправлены"
     )
 
 
@@ -276,7 +276,7 @@ def look(hw):
             if not left or isinstance(e, NoModule):
                 raise
         hw.sleep(0.5)
-    raise Stop("показания батареи не похожи на правду")
+    raise Stop("недостоверные показания батареи")
 
 
 def danger(x, charging):
@@ -284,13 +284,13 @@ def danger(x, charging):
     if x["temp"] > TEMP_MAX:
         return f"батарея нагрелась до {x['temp']} °C"
     if x["temp"] < TEMP_MIN:
-        return f"батарея слишком холодная, {x['temp']} °C"
+        return f"батарея остыла до {x['temp']} °C"
     if max(x["cells"]) > CELL_HIGH:
-        return f"ячейка {max(x['cells'])} мВ, выше безопасного"
+        return f"ячейка выше допустимого напряжения: {max(x['cells'])} мВ"
     if min(x["cells"]) < 2700:
-        return f"ячейка просела до {min(x['cells'])} мВ"
+        return f"ячейка ниже допустимого напряжения: {min(x['cells'])} мВ"
     if charging and max(x["cells"]) - min(x["cells"]) > SPREAD_MAX:
-        return f"разбег ячеек {max(x['cells']) - min(x['cells'])} мВ"
+        return f"разброс ячеек {max(x['cells']) - min(x['cells'])} мВ"
     return None
 
 
@@ -302,7 +302,7 @@ def spread(c):
     return max(c) - min(c)
 
 
-UNFINISHED = dict(discharge="разряд", charge="заряд", balance="выравнивание", unplugged="работа без зарядки")
+UNFINISHED = dict(discharge="разряд", charge="заряд", balance="балансировка", unplugged="работа от батареи")
 
 
 def describe(r):
@@ -310,47 +310,47 @@ def describe(r):
     p = r["phase"]
     if r.get("interrupted"):
         return (
-            f"прервано ({UNFINISHED.get(p, 'отдых')}): {m}"
+            f"прервано ({UNFINISHED.get(p, 'выдержка')}): {m}"
             + (f", {r['mah']:.0f} мА·ч" if "mah" in r else "")
             + f", ячейки {volts(r['cells'])}"
         )
     if p == "discharge":
         return (
-            f"разряд: отдала {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за {m}, {r['why']}; ячейки в начале"
+            f"разряд: отдано {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за {m}, {r['why']}; ячейки в начале"
             f" {volts(r['before'])}, в конце под нагрузкой {volts(r['end'])}"
             + (f"; сопротивление {' / '.join(f'{o:.2f}' for o in r['ohm'])} Ом" if r.get("ohm") else "")
             + f"; {r['temp']} °C"
             + (
-                f"; возвращался на зарядку {r['slips']} {'раз' if r['slips'] == 1 else 'раза'}"
+                f"; возврат в режим заряда: {r['slips']} {'раз' if r['slips'] == 1 else 'раза'}"
                 if r.get("slips")
                 else ""
             )
         )
     if p == "charge":
         return (
-            f"заряд: приняла {r['mah']:.0f} мА·ч за {m}, {r['why']}; ячейки в конце {volts(r['cells'])}, выше"
-            f" всего было {r['top'] / 1000:.3f} В, пауз {r['pauses']}; {r['temp']} °C"
+            f"заряд: принято {r['mah']:.0f} мА·ч за {m}, {r['why']}; ячейки в конце {volts(r['cells'])},"
+            f" максимум {r['top'] / 1000:.3f} В, прерываний {r['pauses']}; {r['temp']} °C"
         )
     if p == "balance":
         return (
-            f"выравнивание {m}: приняла ещё {r['mah']:.0f} мА·ч, ячейки {volts(r['cells'])}, разбег"
+            f"балансировка {m}: принято {r['mah']:.0f} мА·ч, ячейки {volts(r['cells'])}, разброс"
             f" {spread(r['cells'])} мВ; {r['temp']} °C"
         )
     if p == "plugged":
-        return f"зарядку вернули; без неё ноутбук проработал {m} и взял из батареи {r['mah']:.0f} мА·ч"
+        return f"питание подключено; автономная работа {m}, отдано {r['mah']:.0f} мА·ч"
     if p == "died":
         return (
-            f"в прошлый раз ноутбук проработал без зарядки {m} и выключился; ячейки перед этим"
+            f"ноутбук выключился при отключённом питании; автономная работа {m}, ячейки перед выключением"
             f" {volts(r['cells'])}"
         )
     return (
-        f"отдых {m}: ячейки в покое {volts(r['cells'])}, разбег {spread(r['cells'])} мВ"
-        + (f"; за заряд прибавили {' / '.join(f'{v:+d}' for v in r['gain'])} мВ" if r.get("gain") else "")
+        f"выдержка {m}: ячейки в покое {volts(r['cells'])}, разброс {spread(r['cells'])} мВ"
+        + (f"; прирост за заряд {' / '.join(f'{v:+d}' for v in r['gain'])} мВ" if r.get("gain") else "")
         + f"; {r['temp']} °C"
     )
 
 
-RESTART = "ноутбук выключают или перезагружают"
+RESTART = "выключение или перезагрузка ноутбука"
 
 
 class Stop(Exception):
@@ -476,7 +476,7 @@ class Workout:
         if agree(x):
             self.agreed = x["t"]
         elif x["t"] - self.agreed > 90:
-            raise Stop("ячейки и общее напряжение не сходятся")
+            raise Stop("сумма напряжений ячеек не совпадает с общим напряжением")
         return x
 
     def show(self, x, phase):
@@ -538,7 +538,7 @@ class Workout:
         mah = wh = 0.0
         last = loaded = None
         seen = idle = slips = 0
-        why = "время вышло"
+        why = "время этапа истекло"
         hot = base["temp"]
         worst = min(base["cells"])
         self.part = None
@@ -572,7 +572,7 @@ class Workout:
                     why = r
                     break
                 if min(x["cells"]) <= low:
-                    why = f"слабая ячейка дошла до {low} мВ"
+                    why = f"слабая ячейка достигла {low} мВ"
                     break
                 if not seen and s > 20:
                     why = "разряд не начался"
@@ -580,7 +580,7 @@ class Workout:
                 # the controller went back to charging, perhaps because somebody touched the plug: ask again, twice at most
                 if seen and idle * step > 20:
                     if slips == 2:
-                        why = "контроллер сам вернулся на зарядку"
+                        why = "контроллер вернулся в режим заряда"
                         break
                     slips += 1
                     idle = 0
@@ -591,7 +591,7 @@ class Workout:
         s = round(self.hw.now() - start)
         if not self.mains():
             # looked at only now: during a forced discharge the controller always reports "no charger"
-            why = "зарядка отключена"
+            why = "питание отключено"
         ohm = (
             [round((a - b) / -loaded["cur"], 3) for a, b in zip(base["cells"], loaded["cells"])]
             if loaded and base["cur"] == 0
@@ -629,7 +629,7 @@ class Workout:
             if r:
                 raise Danger(r)
             if not x["ac"] and not self.mains():
-                raise Unplugged("зарядка отключена")
+                raise Unplugged("питание отключено")
             if not early and self.hw.now() - start >= 30:
                 early = x["cells"]
             self.part = dict(phase=name, seconds=round(self.hw.now() - start), cells=x["cells"])
@@ -652,14 +652,14 @@ class Workout:
         last = quiet = None
         seen = bad = False
         top = high = pauses = hot = 0
-        why = "время вышло"
+        why = "время этапа истекло"
         flow = 1000.0
         while self.hw.now() - t0 < max_s:
             self.hw.sleep(2)
             x = self.sample("charge")
             hot = max(hot, x["temp"])
             if not x["ac"] and not self.mains():
-                raise Unplugged("зарядка отключена")
+                raise Unplugged("питание отключено")
             r = self.trouble(x, "charge", True)
             if r:
                 self.set("hold")
@@ -684,17 +684,17 @@ class Workout:
             )
             if high >= 4:
                 self.set("hold")
-                why = "самая полная ячейка дошла до предела"
+                why = "самая заряженная ячейка достигла предела"
                 break
             if limit and mah > limit:
                 self.set("hold")
-                why = "приняла намного больше, чем отдала"
+                why = "принято намного больше, чем отдано"
                 break
             if seen and quiet and self.hw.now() - quiet > 180:
-                why = "больше не берёт"
+                why = "ток заряда прекратился"
                 break
             if seen and flow < 50:
-                why = "почти ничего уже не берёт"
+                why = "ток заряда снизился почти до нуля"
                 break  # it goes on and off for a long time; the last drops are not worth hours
             if not seen and self.hw.now() - t0 > start_s:
                 why = "батарея не принимает заряд"
@@ -723,7 +723,7 @@ class Workout:
         """Every run starts from a full battery, otherwise its first discharge could not be compared."""
         c = self.charge(start_s=180, max_s=longest, limit=600)
         if not c["started"]:
-            c["why"] = "она уже полная"
+            c["why"] = "батарея уже заряжена"
         self.done(dict(c, top_up=True))
         if c["stop"]:
             raise Danger(c["why"])
@@ -746,7 +746,7 @@ class Workout:
             top = max(top, *x["cells"])
             high = high + 1 if max(x["cells"]) >= CELL_FULL else 0
             if not x["ac"] and not self.mains():
-                raise Unplugged("зарядка отключена")
+                raise Unplugged("питание отключено")
             r = self.trouble(x, "balance", True)
             if r:
                 raise Danger(r)
@@ -775,7 +775,7 @@ class Workout:
         last = None
         there = 0
         self.note(phase="unplugged", empty=self.empty)
-        self.say("Зарядку отключили. Когда её вернут, циклы продолжатся сами")
+        self.say("Питание отключено. После подключения циклы продолжатся автоматически")
         while there < 3:
             x = self.sample("unplugged", True)
             there = there + 1 if x["ac"] else 0
@@ -815,7 +815,7 @@ class Workout:
             raise Stop("разряд не начинается: " + d["why"])
         if d["why"].startswith(("батарея", "ячейка")):
             raise Danger(d["why"])
-        if d["why"].startswith("зарядка"):
+        if d["why"].startswith("питание"):
             raise Unplugged(d["why"])
         empty = self.done(self.rest(rest_empty or 60 * self.renew()["rest_empty_min"], "rest_empty"))
         c = self.done(self.charge(limit=1.5 * d["mah"] + 150, max_s=longest_charge))
@@ -824,7 +824,7 @@ class Workout:
             raise Danger(c["why"])
         if not c["started"]:
             raise Stop("после разряда батарея не приняла заряд")
-        if self.renew()["balance_min"] and not c["why"].startswith(("самая", "приняла")):
+        if self.renew()["balance_min"] and not c["why"].startswith(("самая", "принято")):
             self.done(self.balance(60 * self.set_up["balance_min"]))
         full = self.rest(rest_full or 60 * self.renew()["rest_full_min"], "rest_full")
         self.done(dict(full, gain=[b - a for a, b in zip(empty["cells"], full["cells"])]))
@@ -834,8 +834,8 @@ class Workout:
         else:
             self.stale += 1
         self.say(
-            f"Цикл {self.n} закончен. Лучший результат пока {self.best:.0f} мА·ч"
-            + (f", без улучшения уже {self.stale} подряд" if self.stale else "")
+            f"Цикл {self.n} завершён. Лучший результат: {self.best:.0f} мА·ч"
+            + (f", циклов без улучшения подряд: {self.stale}" if self.stale else "")
         )
 
     def run(
@@ -858,7 +858,7 @@ class Workout:
         self.empty = False
         self.last_words()
         self.note(phase="start", settings=self.renew())
-        self.say("Запуск. Циклы идут, пока их не остановят: battery-workout stop")
+        self.say("Запуск. Остановка вручную: battery-workout stop")
         n = first
         begun = min(begun or first, first)
         fresh = True
@@ -935,7 +935,7 @@ def report(path=None):
     """The phases put together cycle by cycle."""
     p = path or os.path.join(LOG, "phases.jsonl")
     if not os.path.exists(p):
-        print("Записей ещё нет")
+        print("Записей нет")
         return
     for r in records(p):
         if r["phase"] == "start":
@@ -947,11 +947,11 @@ def report(path=None):
         elif r["phase"] in ("rest_first", "plugged", "died", "balance") or r.get("top_up"):
             print("  " + describe(r)[0].upper() + describe(r)[1:])
         elif r["phase"] == "unplugged":
-            print(f"  {r['at'][11:16]} зарядку отключили")
+            print(f"  {r['at'][11:16]} питание отключено")
         else:
             if r["phase"] == "discharge":
                 print(
-                    f"  Цикл {r['cycle']}: отдала {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за"
+                    f"  Цикл {r['cycle']}: отдано {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за"
                     f" {r['seconds'] / 60:.1f} мин"
                     + (
                         f", сопротивление ячеек {' / '.join(f'{o:.2f}' for o in r['ohm'])} Ом"
@@ -960,13 +960,13 @@ def report(path=None):
                     )
                 )
             if r["phase"] == "charge":
-                print(f"          приняла {r['mah']:.0f} мА·ч за {r['seconds'] / 60:.0f} мин ({r['why']})")
+                print(f"          принято {r['mah']:.0f} мА·ч за {r['seconds'] / 60:.0f} мин ({r['why']})")
             if r["phase"] == "rest_empty":
-                print(f"          пустая    {volts(r['cells'])}, разбег {spread(r['cells'])} мВ")
+                print(f"          после разряда {volts(r['cells'])}, разброс {spread(r['cells'])} мВ")
             if r["phase"] == "rest_full":
                 print(
-                    f"          заряжена  {volts(r['cells'])}, разбег {spread(r['cells'])} мВ, ячейки"
-                    f" прибавили {' / '.join(f'{v:+d}' for v in r['gain'])} мВ"
+                    f"          после заряда  {volts(r['cells'])}, разброс {spread(r['cells'])} мВ, прирост"
+                    f" {' / '.join(f'{v:+d}' for v in r['gain'])} мВ"
                 )
 
 
@@ -993,9 +993,9 @@ def wanted():
     if d.get("boot") == boot_id():
         return True
     if d.get("discharging"):
-        why = "ноутбук выключился посреди разряда, поэтому циклы сами не продолжились"
+        why = "ноутбук выключился во время разряда, требуется запуск вручную"
     elif not settings()["resume"]:
-        why = "ноутбук перезагрузили"
+        why = "ноутбук перезагружен"
     else:
         put(WANT, json.dumps(dict(d, boot=boot_id(), discharging=False)), True)
         return True
@@ -1037,10 +1037,10 @@ def change(pairs):
     for p in pairs:
         k, _, v = p.partition("=")
         if k not in SETTINGS:
-            sys.exit(f"нет такой настройки: {k}. Есть {', '.join(SETTINGS)}")
+            sys.exit(f"Неизвестная настройка: {k}. Доступны: {', '.join(SETTINGS)}")
         lo, hi = SETTINGS[k][1:]
         if not v.isascii() or not v.isdigit() or not lo <= int(v) <= hi:
-            sys.exit(f"не подходит: {p}. Можно от {lo} до {hi}")
+            sys.exit(f"Недопустимое значение: {p}. Допустимо от {lo} до {hi}")
         d[k] = int(v)
     put(CONF, json.dumps(d, indent=1) + "\n")
 
@@ -1062,11 +1062,11 @@ def switch(cmd):
     if os.path.exists(WANT) and (cmd == "stop" or r and not was):
         os.remove(WANT)
     if r:
-        print("Не получилось, подробности: battery-workout log")
+        print("Команда не выполнена. Подробности: battery-workout log")
     elif cmd == "start":
-        print("Запущено. Остановить: battery-workout stop")
+        print("Циклы запущены. Остановка: battery-workout stop")
     else:
-        print("Остановлено. Итоги: battery-workout report")
+        print("Циклы остановлены. Итоги: battery-workout report")
     sys.exit(r)
 
 
@@ -1088,16 +1088,16 @@ def guardian(limit):
 
 
 USAGE = """battery-workout КОМАНДА
-  start             запустить циклы в фоне
-  stop              остановить, батарея вернётся к обычной зарядке
-  status            что с батареей сейчас (то же самое без команды)
+  start             запуск циклов в фоновом режиме
+  stop              остановка и возврат к обычному режиму
+  status            текущее состояние батареи (команда по умолчанию)
   report            итоги по циклам
-  analyse           подробный разбор: сравнимые циклы, тренд, вывод
-  log               журнал словами
-  settings          настройки
-  set имя=число ... изменить настройки
-  auto              вернуть батарее обычный режим, если программа не сделала этого сама
-  check             подходит ли этот ноутбук"""
+  analyse           подробный анализ: сопоставимые циклы, тренд, заключение
+  log               текстовый журнал
+  settings          текущие настройки
+  set имя=число ... изменение настроек
+  auto              принудительный возврат батареи в обычный режим
+  check             проверка совместимости ноутбука"""
 COMMANDS = "start stop status report analyse log settings set auto check run watch wanted probe".split()
 
 
@@ -1110,7 +1110,7 @@ def main():
         report()
         return
     if cmd == "log":
-        print(peek(os.path.join(LOG, "log.txt")) or "Записей ещё нет")
+        print(peek(os.path.join(LOG, "log.txt")) or "Записей нет")
         return
     if cmd == "analyse":
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(LIB, "model.py"), LOG])
@@ -1121,7 +1121,7 @@ def main():
         print(stranger(), file=sys.stderr)
         sys.exit(cmd != "auto")  # "auto" runs at every boot; here it simply has nothing to do
     if cmd == "check":
-        print("Ноутбук подходит")
+        print("Модель ноутбука поддерживается")
         return
     if os.geteuid():
         os.execvp("sudo", ["sudo", "-n", os.path.realpath(__file__), *sys.argv[1:]])
@@ -1140,16 +1140,16 @@ def main():
         hw.mode("auto")
         if os.path.exists(os.path.join(RUN, "state.json")):
             os.remove(os.path.join(RUN, "state.json"))
-        print("обычный режим")
+        print("Восстановлен обычный режим")
         return
     if cmd == "status":
         x = look(hw)
         c = x["cells"]
         on = active()
         print(
-            ("Циклы идут. " if on else "Циклы не запущены. ")
-            + f"{x['volt'] / 1000:.2f} В, ток {x['cur']} мА, ячейки {c[0]} / {c[1]} / {c[2]} мВ (разбег"
-            f" {spread(c)}), {x['temp']} °C, контроллер считает {x['remain']} мА·ч"
+            ("Циклы выполняются. " if on else "Циклы остановлены. ")
+            + f"{x['volt'] / 1000:.2f} В, ток {x['cur']} мА, ячейки {c[0]} / {c[1]} / {c[2]} мВ (разброс"
+            f" {spread(c)}), {x['temp']} °C, остаток по данным контроллера {x['remain']} мА·ч"
         )
         return
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))

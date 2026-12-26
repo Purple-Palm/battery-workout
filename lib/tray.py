@@ -279,7 +279,7 @@ class App(QObject):
         phase = d["phase"] if d else None
         self.a_go.setText("Остановить циклы" if d else "Запустить циклы")
         self.a_show.setText("Показать окно" if self.term else "Открыть окно")
-        self.a_quit.setText("Выйти, циклы продолжатся" if d else "Выйти")
+        self.a_quit.setText("Выйти (циклы продолжатся)" if d else "Выйти")
         if d:
             name, p = PHASE.get(phase, ("…", PHASE["idle"][1]))
             part = d.get("part") or {}
@@ -296,7 +296,7 @@ class App(QObject):
         else:
             col = (124, 135, 166)
             level = 0.5
-            head = "Циклы стоят"
+            head = "Циклы остановлены"
             more = "Нажмите, чтобы открыть окно"
         self.a_now.setText(head)
         self.icon.setToolTip(f"Battery Workout\n{head}\n{more}")
@@ -316,7 +316,7 @@ class App(QObject):
             text = bytes(p.readAll()).decode(errors="replace").strip().split("\n")[-1]
             if code or how == QProcess.ExitStatus.CrashExit:
                 say(
-                    f"{'Остановить' if stop else 'Запустить'} не получилось",
+                    f"Не удалось {'остановить' if stop else 'запустить'} циклы",
                     text or "Подробности: battery-workout log",
                 )
             p.deleteLater()
@@ -346,15 +346,15 @@ class App(QObject):
         if phase == "unplugged" and old != "unplugged":
             left = model.reserve(self.rows, model.cycles(self.rows), d, self.gauge)[0]
             tell(
-                "Зарядку отключили",
-                ("" if left is None else f"Ноутбук проработает примерно {max(1, left):.0f} мин. ")
-                + "Когда вернёте её, циклы продолжатся сами.",
+                "Питание отключено",
+                ("" if left is None else f"Время автономной работы: ≈ {max(1, left):.0f} мин. ")
+                + "После подключения питания циклы продолжатся автоматически.",
             )
         if not fresh:
             return
         for r in self.rows[n:] if n else ():
             if r["phase"] == "stop" and r["why"] not in CALM:
-                tell("Циклы остановились", r["why"][:1].upper() + r["why"][1:] + ".")
+                tell("Циклы остановлены", r["why"][:1].upper() + r["why"][1:] + ".")
         key, text, why = model.verdict(model.judge(model.cycles(self.rows)))
         if key != remember().get("verdict"):
             if key in ("good", "level", "bad"):

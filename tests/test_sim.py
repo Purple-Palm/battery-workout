@@ -234,7 +234,7 @@ def go(
         bw.print = lambda *a, **k: out.append(" ".join(map(str, a)))
         bw.report(d + "/phases.jsonl")
         bw.print = lambda *a, **k: None
-        checks["report"] = sum("отдала" in o for o in out) >= n and "Остановка" in out[-1]
+        checks["report"] = sum("отдано" in o for o in out) >= n and "Остановка" in out[-1]
         if "show" in sys.argv:
             real("\n".join(out))
             real("\n".join(text[:9]))
@@ -277,7 +277,7 @@ tests = [
     lambda: go(
         "stopped in the middle of a charge", "остановлено вручную", cycles=None, part="charge", stop_at=4600
     ),
-    lambda: go("endless trickle at the end of a charge", "почти ничего", trickle=35, full=3),
+    lambda: go("endless trickle at the end of a charge", "почти до нуля", trickle=35, full=3),
     lambda: go("refuses charge", "не приняла заряд", accepts=False),
     lambda: go("overheats", "нагрелась", heat=3),
     lambda: go("overheats, the siren is allowed", "нагрелась", heat=3, conf=dict(siren=1)),
@@ -367,7 +367,7 @@ def unplugged():
     f.ac = 0
     w = bw.Workout(f, tempfile.mkdtemp())
     d = w.discharge()
-    ok = d["why"] == "зарядка отключена" and f.m == "auto"
+    ok = d["why"] == "питание отключено" and f.m == "auto"
     real("PASS" if ok else "FAIL", "charger unplugged |", d["why"])
     return ok
 
@@ -395,19 +395,19 @@ def boots():
     """What happens at the next boot after different endings."""
     ok = []
     for name, off, lost, resume, again, says in (
-        ("died without the charger", 4500, 3000, 1, True, "проработал без зарядки 2"),
+        ("died without the charger", 4500, 3000, 1, True, "автономная работа 2"),
         (
             "died without the charger, then waited for the user",
             4500,
             3000,
             0,
             False,
-            "проработал без зарядки 2",
+            "автономная работа 2",
         ),
-        ("died in the middle of a discharge", 700, None, 1, False, "посреди разряда"),
+        ("died in the middle of a discharge", 700, None, 1, False, "во время разряда"),
         ("died at rest", 2500, None, 1, True, "Запуск"),
-        ("switched off in the settings", 2500, None, 0, False, "перезагрузили"),
-        ("rebooted", None, None, 1, True, "выключают или перезагружают"),
+        ("switched off in the settings", 2500, None, 0, False, "перезагружен"),
+        ("rebooted", None, None, 1, True, "выключение или перезагрузка"),
         ("stopped by the user, then rebooted", None, None, 1, False, "остановлено вручную"),
     ):
         d = tempfile.mkdtemp()
@@ -569,7 +569,7 @@ def first_launch():
     t = command(d, "watch", Laptop=Fake, active=lambda: next(asked))
     ok = t.count('"cells"') == 5 and os.path.exists(d + "/log/samples.csv")
     os.remove(d + "/log/samples.csv")
-    ok = ok and command(d, "log") == command(d, "report") == "Записей ещё нет"
+    ok = ok and command(d, "log") == command(d, "report") == "Записей нет"
     real("PASS" if ok else "FAIL", "the first launch, nothing is recorded yet")
     return ok
 
@@ -638,7 +638,7 @@ def cut_off():
     ok = [r["cycle"] for r in rows if r["phase"] == "discharge"] == [1, 2, 3]
     ok = ok and [r["phase"] for r in rows].count("start") == 2 and rows[-1]["phase"] == "stop"
     ok = ok and {l.count(",") for l in open(s)} == {bw.COLUMNS.count(","), 1}
-    ok = ok and command(d, "report").count("отдала") == 3 and command(d, "log").count("отдала") == 3
+    ok = ok and command(d, "report").count("отдано") == 3 and command(d, "log").count("отдано") == 3
     lines = open(p, errors="replace").readlines()
     lost = next(i for i, l in enumerate(lines) if '"discharge"' in l)
     open(p, "w").writelines(lines[:lost] + lines[lost + 1 :])

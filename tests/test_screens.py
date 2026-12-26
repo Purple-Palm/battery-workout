@@ -27,7 +27,7 @@ def cycle(n, whole=True, **more):
                 seconds=600 if whole else 200,
                 mah=90 + n % 7 if whole else 30,
                 wh=1,
-                why="слабая ячейка дошла до 3300 мВ" if whole else "зарядка отключена",
+                why="слабая ячейка достигла 3300 мВ" if whole else "питание отключено",
                 started=True,
                 before=[3940, 4100, 3880],
                 ohm=[0.2, 0.17, 0.22],
@@ -40,7 +40,15 @@ def cycle(n, whole=True, **more):
     if whole:
         r += [
             dict(phase="rest_empty", seconds=1200, cells=[3855, 4046, 3806], temp=22),
-            dict(phase="charge", seconds=2400, mah=95, top=4260, pauses=70, why="больше не берёт", temp=24),
+            dict(
+                phase="charge",
+                seconds=2400,
+                mah=95,
+                top=4260,
+                pauses=70,
+                why="ток заряда прекратился",
+                temp=24,
+            ),
             dict(phase="rest_full", seconds=1200, cells=[3940, 4100, 3880], gain=[85, 54, 74], temp=22),
         ]
     else:
@@ -62,6 +70,12 @@ for name, rows, numbers, total in (
     ("started and stopped", [start, stop], [], None),
     ("one discharge, cut short", [start, *cycle(1, False), stop], [1], "1 цикл с "),
     ("two, both cut short", [start, *cycle(1, False), start, *cycle(2, False)], [1, 2], "2 цикла с "),
+    (
+        "cut short, in the words of version 1",
+        [start, *cycle(1, False, why="зарядка отключена")],
+        [1],
+        "1 цикл с ",
+    ),
     ("one whole, one cut short", [start, *cycle(1), *cycle(2, False)], [1, 2], "2 цикла с "),
     ("the resistance is not known", [start, *cycle(1, ohm=None), stop], [1], "1 цикл с "),
     ("died without the charger", [start, *cycle(1), *dead], [1], "1 цикл с "),
@@ -83,8 +97,8 @@ for name, rows, numbers, total in (
             said = re.search(r"\d+ цикл\S* с ", "".join(c.ch[4]))
             if tab == 1 and w == 135 and (said and said[0]) != total:
                 wrong.append(f"charts: {said and said[0]}")
-            if tab == 2 and numbers and "".join(c.ch[5][4:9]).strip() != str(numbers[-1]):
-                wrong.append("table: " + "".join(c.ch[5]))
+            if tab == 2 and numbers and "".join(c.ch[6][4:9]).strip() != str(numbers[-1]):
+                wrong.append("table: " + "".join(c.ch[6]))
     got = [q["n"] for q in model.cycles(model.lines(d + "/phases.jsonl"))]
     if got != numbers:
         wrong.append(f"numbers {got}")
@@ -97,7 +111,7 @@ for name, rows, numbers, total in (
     except Exception as e:
         wrong.append(f"the analysis: {type(e).__name__}: {e}")
     check(name, not wrong, wrong)
-text = "Пробел: начать разминку. Батарея дозарядится, отдохнёт и пойдёт по кругу. Всё в фоне."
+text = "Пробел: запуск циклов. Перед первым разрядом батарея зарядится полностью. Окно можно закрыть."
 hints = [ui.fit(text, w, 2) for w in range(24, 120)]
 check(
     "a hint without enough room loses whole sentences, not its last word",
