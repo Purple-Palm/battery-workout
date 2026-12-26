@@ -1,9 +1,12 @@
 """Runs the workout logic against an imitated battery; nothing here touches the real one."""
 
-import importlib.machinery, importlib.util, json, os, sys, tempfile
+import glob, importlib.machinery, importlib.util, json, os, sys, tempfile, threading, time
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
+# whatever goes wrong here, the folders of the real program are out of reach
+os.environ.update({"BW_" + k: f"{tempfile.gettempdir()}/bw-none/{k}" for k in ("LOG", "RUN", "CONF", "WANT")})
 l = importlib.machinery.SourceFileLoader("bw", ROOT + "/bin/battery-workout")
 s = importlib.util.spec_from_loader("bw", l)
 bw = importlib.util.module_from_spec(s)
@@ -33,6 +36,7 @@ class Fake:
         trickle=0,
         off_at=None,
         slip=None,
+        deaf=0,
     ):
         self.t = 1e9
         self.cap = list(cap)
@@ -57,6 +61,7 @@ class Fake:
         self.back = back
         self.off_at = off_at
         self.slip = slip
+        self.deaf = deaf
 
     def cur(self):
         if not self.ac:
@@ -110,6 +115,8 @@ class Fake:
         x = self.true()
         self.shown = getattr(self, "shown", None) or x
         self.reads += 1
+        if self.deaf and self.reads % self.deaf == 0:
+            raise OSError(62, "Timer expired")  # now and then the controller does not answer in time
         bad = self.glitch and self.reads % self.glitch == 0  # now and then one number is caught half-updated
         return dict(
             self.shown,
@@ -280,6 +287,7 @@ tests = [
     lambda: go("too much spread", "", soc=(0.9, 0.95, 0.1), cap=(600, 600, 4000)),
     lambda: go("huge resistance", "", ohm=1.2),
     lambda: go("half-updated numbers", "все циклы", glitch=97),
+    lambda: go("a controller that does not always answer", "все циклы", full=3, deaf=7),
     lambda: go(
         "charger gone while resting, comes back",
         "все циклы",
@@ -388,6 +396,14 @@ def boots():
     ok = []
     for name, off, lost, resume, again, says in (
         ("died without the charger", 4500, 3000, 1, True, "проработал без зарядки 2"),
+        (
+            "died without the charger, then waited for the user",
+            4500,
+            3000,
+            0,
+            False,
+            "проработал без зарядки 2",
+        ),
         ("died in the middle of a discharge", 700, None, 1, False, "посреди разряда"),
         ("died at rest", 2500, None, 1, True, "Запуск"),
         ("switched off in the settings", 2500, None, 0, False, "перезагрузили"),
@@ -419,7 +435,11 @@ def boots():
             ok.append(f"{name}: start at boot is {got}")
         if os.path.exists(bw.WANT) != again:
             ok.append(name + ": the mark is wrong")
-        if got:
+        if "waited" in name:  # the window was open for a while, then the user has started the cycles again
+            with bw.open_samples(d + "/samples.csv") as s:
+                s.writelines(bw.row(dict(Fake().read(), want_ma=0), "idle", 0, "") for _ in range(500))
+            bw.put(bw.WANT, json.dumps(dict(boot="two", discharging=False)))
+        if got or "waited" in name:
             f2 = Fake(stop_at=1000)
             f2.t = f.t + 600
             f2.stop_at = f2.t - 1e9 + 500
@@ -433,7 +453,7 @@ def boots():
             ok.append(f'{name}: no "{says}" in the log')
         if ("died without" in name) != ('"died"' in open(d + "/phases.jsonl").read()):
             ok.append(name + ": wrong record about the end")
-    real("FAIL" if ok else "PASS", "next boot after six endings", ok)
+    real("FAIL" if ok else "PASS", "next boot after seven endings", ok)
     return not ok
 
 
@@ -444,8 +464,6 @@ def packing():
     bw.tidy(w, 10)
     w.sample("y")
     w.samples.close()
-    import glob, time
-
     for _ in range(50):
         if glob.glob(d + "/*.gz"):
             break
@@ -453,6 +471,16 @@ def packing():
     ok = len(glob.glob(d + "/samples-until-*.gz")) == 1 and open(d + "/samples.csv").read().count("\n") == 2
     real("PASS" if ok else "FAIL", "a big samples.csv is packed and begun anew")
     return ok
+
+
+class Trap:
+    """Stands for a module; what could reach the real laptop is written down instead of being done."""
+
+    def __init__(self, real, **own):
+        self.__dict__.update(own, real=real)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
 
 
 def strangers():
@@ -463,16 +491,6 @@ def strangers():
         for k in ("EC", "CALL", "LOG", "RUN", "WANT", "CONF", "dmi", "subprocess", "os", "sys")
     }
     done = []
-
-    class Trap:
-        """Stands for a module; what could reach the real laptop is written down instead of being done."""
-
-        def __init__(self, real, **own):
-            self.__dict__.update(own, real=real)
-
-        def __getattr__(self, name):
-            return getattr(self.real, name)
-
     trap = lambda name: lambda *a, **k: done.append(name)
     bw.os = Trap(os, geteuid=lambda: 0, execvp=trap("sudo"), execv=trap("exec"), fork=trap("fork"))
     bw.subprocess = Trap(keep["subprocess"], run=trap("run"), Popen=trap("popen"))
@@ -513,14 +531,162 @@ def strangers():
     return ok and not os.path.getsize(d + "/CALL")
 
 
+def command(d, *argv, **own):
+    """One command of the real program, with folder `d` in place of the system. Returns what it has said."""
+    said = []
+    paths = dict(EC="ec/io", CALL="acpi/call", LOG="log", RUN="run", CONF="conf.json", WANT="lib/wanted")
+    with mock.patch.multiple(
+        bw,
+        **{k: f"{d}/{v}" for k, v in paths.items()},
+        **dict(
+            dict(
+                dmi=dict(sys_vendor="HP", board_name="8332").get,
+                active=lambda: False,
+                os=Trap(os, geteuid=lambda: 0),
+                sys=Trap(sys, argv=["battery-workout", *argv]),
+                time=Trap(time, sleep=lambda s: None),
+                subprocess=Trap(
+                    bw.subprocess, run=mock.Mock(return_value=mock.Mock(returncode=0)), Popen=mock.Mock()
+                ),
+                print=lambda *a, **k: said.append(" ".join(map(str, a))),
+            ),
+            **own,
+        ),
+    ):
+        try:
+            bw.main()
+        except SystemExit as e:
+            said.append(str(e.code))
+        except bw.NoModule as e:
+            said.append(str(e))
+    return "\n".join(said)
+
+
+def first_launch():
+    """The window is opened and the log is asked for before there was any cycle, so before there is a folder for it."""
+    d = tempfile.mkdtemp()
+    asked = iter([False, True])
+    t = command(d, "watch", Laptop=Fake, active=lambda: next(asked))
+    ok = t.count('"cells"') == 5 and os.path.exists(d + "/log/samples.csv")
+    os.remove(d + "/log/samples.csv")
+    ok = ok and command(d, "log") == command(d, "report") == "Записей ещё нет"
+    real("PASS" if ok else "FAIL", "the first launch, nothing is recorded yet")
+    return ok
+
+
+def no_module():
+    """After an update of the kernel its modules may be missing: every command says so, and start starts nothing."""
+    d = tempfile.mkdtemp()
+    os.makedirs(d + "/log")
+    ok = []
+    run = mock.Mock(return_value=mock.Mock(returncode=0))
+    for cmd in ("status", "watch", "start"):
+        ok.append("ec_sys" in command(d, cmd, subprocess=Trap(bw.subprocess, run=run)))
+    os.mkdir(d + "/ec")
+    open(d + "/ec/io", "wb").write(bytes(256))
+    for cmd in ("auto", "start"):
+        ok.append("acpi_call" in command(d, cmd, subprocess=Trap(bw.subprocess, run=run)))
+    ok += [not run.called, not os.path.exists(d + "/lib/wanted")]
+    ok.append("acpi_call" in command(d, "run") and "модуль ядра acpi_call" in open(d + "/log/log.txt").read())
+    real("PASS" if all(ok) else f"FAIL {ok}", "a missing kernel module is named")
+    return all(ok)
+
+
+def counted():
+    """The number of cycles in the settings counts from the start by the user, whatever happens to the laptop since."""
+    d = tempfile.mkdtemp()
+    open(d + "/conf.json", "w").write(json.dumps(dict(cycles=3)))
+    [os.mkdir(f"{d}/{v}") or open(f"{d}/{v}/{f}", "w").close() for v, f in (("ec", "io"), ("acpi", "call"))]
+    p = d + "/log/phases.jsonl"
+    done = lambda: [
+        r["cycle"] for r in bw.records(p) if r["phase"] == "discharge" and not r.get("interrupted")
+    ]
+    seen = []
+    for boot, stop_at in (("one", 9000), ("two", None)):
+        own = dict(boot_id=lambda: boot, Laptop=lambda: Fake(stop_at=stop_at))
+        command(d, "start" if boot == "one" else "wanted", **own)
+        command(d, "run", **own)
+        seen.append(done())
+    ok = 0 < len(seen[0]) < 3 and seen[1] == [1, 2, 3] and not os.path.exists(d + "/lib/wanted")
+    for lost, want in ((False, [1, 2, 3, 4, 5, 6]), (True, [1, 2, 3])):
+        command(d, "start", boot_id=lambda: "two")
+        lost and os.remove(p)
+        command(d, "run", boot_id=lambda: "two", Laptop=Fake)
+        seen.append(done())
+        ok = ok and seen[-1] == want
+    real(
+        "PASS" if ok else "FAIL",
+        "three cycles are three, with a reboot in between or without the old log",
+        seen,
+    )
+    return ok
+
+
+def cut_off():
+    """The power goes in the middle of a line, here even in the middle of a letter. The log stays usable, what is written
+    next is not lost, and no number is given twice."""
+    d = tempfile.mkdtemp()
+    p = d + "/log/phases.jsonl"
+    command(d, "run", "2", Laptop=Fake)
+    text = open(p, "rb").read()
+    open(p, "wb").write(text[: text.rindex("пройдены".encode()) + 3])
+    s = d + "/log/samples.csv"
+    open(s, "a").write("1000000000.0,rest_fu")
+    open(d + "/log/log.txt", "ab").write("Остановка".encode()[:-1])
+    command(d, "run", "1", Laptop=Fake)
+    rows = list(bw.records(p))
+    ok = [r["cycle"] for r in rows if r["phase"] == "discharge"] == [1, 2, 3]
+    ok = ok and [r["phase"] for r in rows].count("start") == 2 and rows[-1]["phase"] == "stop"
+    ok = ok and {l.count(",") for l in open(s)} == {bw.COLUMNS.count(","), 1}
+    ok = ok and command(d, "report").count("отдала") == 3 and command(d, "log").count("отдала") == 3
+    lines = open(p, errors="replace").readlines()
+    lost = next(i for i, l in enumerate(lines) if '"discharge"' in l)
+    open(p, "w").writelines(lines[:lost] + lines[lost + 1 :])
+    ok = ok and bw.next_cycle(p) == 4
+    real("PASS" if ok else "FAIL", "a record cut by a power loss")
+    return ok
+
+
+class Dead(Fake):
+    """A controller that never answers, and takes its time to say so."""
+
+    def read(self):
+        self.t += 2.5
+        raise OSError(62, "Timer expired")
+
+
+def details():
+    d = tempfile.mkdtemp()
+    ok = []
+    gate = threading.Event()
+    with mock.patch.object(os, "sync", gate.wait):
+        a = time.time()
+        bw.flush(0.2)
+        ok.append(time.time() - a < 5)  # a disk that is busy for minutes does not keep the watchdog waiting
+    gate.set()
+    with mock.patch.object(bw, "glob", Trap(glob, glob=lambda p: [d + "/gone"])):
+        ok.append(object.__new__(bw.Laptop).context().count(",") == 2)  # a sensor that has just gone
+    f = Dead()
+    ok.append(
+        not bw.Workout(f, d + "/dead").mains() and f.t < 1e9 + 15
+    )  # the watchdog would wait 45 s, not more
+    ok.append("от 3200 до 3700" in command(d, "set", "discharge_to_mv=3100"))
+    ok.append("siren" in command(d, "set", "speed=1") and not os.path.exists(d + "/conf.json"))
+    command(d, "set", "cycles=5", "siren=1")
+    ok.append(json.load(open(d + "/conf.json"))["cycles"] == 5)
+    r = dict(phase="discharge", seconds=60, mah=9, wh=1, why="", before=[1] * 3, end=[1] * 3, temp=20)
+    ok += [bw.describe(dict(r, slips=n)).endswith(t) for n, t in ((1, " 1 раз"), (2, " 2 раза"))]
+    real("PASS" if all(ok) else f"FAIL {ok}", "a slow disk, a lost sensor, wrong settings, the words")
+    return all(ok)
+
+
 tests += [unplugged, crash, boots, packing, strangers]
+tests += [first_launch, no_module, counted, cut_off, details]
 part = next((a for a in sys.argv[1:] if "/" in a), "0/1")
 i, n = map(int, part.split("/"))  # 0/4, 1/4 ...: a share of the tests, to run several at once
 
 
 def timed(t):
-    import time
-
     a = time.time()
     ok = t()
     "time" in sys.argv and real(f"      {time.time() - a:.1f} s")

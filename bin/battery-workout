@@ -15,7 +15,7 @@ a restart of the laptop. By itself it stops only when something is wrong. Everyt
 The window (battery-workout-app) only shows this and calls start/stop/set; the cycles do not depend on it.
 """
 
-import glob, json, os, signal, socket, subprocess, sys, time
+import glob, json, os, signal, socket, subprocess, sys, threading, time
 
 # Laptops on which the commands below have been checked: maker and board, as DMI names them. On another one the same
 # calls could mean something else.
@@ -33,7 +33,6 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 LIB = HERE + ("/../lib/battery-workout" if os.path.exists(HERE + "/../lib/battery-workout") else "/../lib")
 MODES = {"auto": 0x000, "discharge": 0x200, "hold": 0x500}  # nothing else is ever sent
 
-CELL_LOW = 3300  # mV, under load: end of a discharge (cells are damaged below about 2500-3000)
 # While charging, the battery's own protection holds the fullest cell near 4260 mV with short pauses (measured
 # 2026-12-24; most of the excess over the resting voltage is resistance). These limits are only a backup in case
 # that protection fails.
@@ -47,7 +46,7 @@ TEMP_MAX = 40
 TEMP_MIN = 8
 # name: default, lowest, highest. The limits are here, in the root part, so no window can ask for something unsafe.
 SETTINGS = dict(
-    discharge_to_mv=(3300, 3200, 3700),
+    discharge_to_mv=(3300, 3200, 3700),  # under load; cells are damaged below about 2500-3000
     rest_empty_min=(20, 5, 120),
     rest_full_min=(20, 5, 120),
     balance_min=(0, 0, 720),
@@ -63,13 +62,18 @@ COLUMNS = (
 )
 
 
-def settings():
+def load(path):
+    """A small .json file; empty if there is none or it is broken."""
     try:
-        with open(CONF) as f:
+        with open(path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         d = {}
-    d = d if isinstance(d, dict) else {}
+    return d if isinstance(d, dict) else {}
+
+
+def settings():
+    d = load(CONF)
     return {k: max(lo, min(hi, d[k])) if type(d.get(k)) is int else v for k, (v, lo, hi) in SETTINGS.items()}
 
 
@@ -89,19 +93,46 @@ def boot_id():
         return f.read().strip()
 
 
+def mend(path):
+    """A power loss may have cut the last line. It is ended here, or the next one would be glued to it and lost too."""
+    with open(path, "ab+") as f:
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+
+
 def append(path, line):
+    mend(path)
     with open(path, "a") as f:
         f.write(line + "\n")
         f.flush()
         os.fsync(f.fileno())
 
 
-def dmi(name):
+def records(path):
+    """What can be read in a .jsonl file: a line cut by a power loss must not cost the others."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict):
+                yield r
+
+
+def peek(path):
+    """The text of a small file, or nothing."""
     try:
-        with open("/sys/class/dmi/id/" + name) as f:
+        with open(path, errors="replace") as f:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def dmi(name):
+    return peek("/sys/class/dmi/id/" + name)
 
 
 def stranger():
@@ -117,6 +148,20 @@ def stranger():
     )
 
 
+class NoModule(OSError):
+    pass  # nothing leads to the battery: a kernel module is not loaded
+
+
+def reach(path, module, *how, **more):
+    """Opens a file that exists only while a kernel module is loaded."""
+    try:
+        return open(path, *how, **more)
+    except FileNotFoundError:
+        raise NoModule(
+            f"Не загружен модуль ядра {module}. Если ядро недавно обновлялось, перезагрузите ноутбук"
+        ) from None
+
+
 class Laptop:
     """The real embedded controller. There is no such object on a laptop nobody has checked."""
 
@@ -125,7 +170,7 @@ class Laptop:
             raise SystemExit(stranger())
 
     def read(self):
-        with open(EC, "rb", buffering=0) as f:
+        with reach(EC, "ec_sys", "rb", buffering=0) as f:
             f.seek(0xA3)
             a = f.read(1)[0]
             f.seek(0xC1)
@@ -150,35 +195,24 @@ class Laptop:
         )
 
     def context(self):
-        """What the laptop itself is doing: it decides how hard the battery has to work."""
+        """What the laptop itself is doing: it decides how hard the battery has to work. What cannot be read stays
+        empty, that is no reason to stop."""
         if time.time() - getattr(self, "ctx_at", 0) > 10:
             self.ctx_at = time.time()
+            chips = glob.glob("/sys/class/hwmon/hwmon*")
+            cpu = [h + "/temp1_input" for h in chips if peek(h + "/name") == "k10temp"]
+            light = glob.glob("/sys/class/backlight/*/actual_brightness")
             v = []
-            for name, k in (
-                ("/proc/loadavg", 1),
-                (
-                    next(
-                        (
-                            h + "/temp1_input"
-                            for h in glob.glob("/sys/class/hwmon/hwmon*")
-                            if open(h + "/name").read().strip() == "k10temp"
-                        ),
-                        "",
-                    ),
-                    1000,
-                ),
-                ("/sys/class/backlight/amdgpu_bl1/actual_brightness", 1),
-            ):
+            for files, k in ((["/proc/loadavg"], 1), (cpu, 1000), (light, 1)):
                 try:
-                    with open(name) as f:
-                        v.append(f"{float(f.read().split()[0]) / k:g}")
-                except (OSError, ValueError):
+                    v.append(f"{float(peek(files[0]).split()[0]) / k:g}")
+                except (IndexError, ValueError):
                     v.append("")
             self.ctx = ",".join(v)
         return self.ctx
 
     def mode(self, name):
-        with open(CALL, "w") as f:
+        with reach(CALL, "acpi_call", "w") as f:
             f.write("\\_SB.WMID.SBCO 0x%x" % MODES[name])
         with open(CALL) as f:
             r = f.read()
@@ -230,6 +264,21 @@ def agree(x):
     return abs(sum(x["cells"]) - x["volt"]) < 400
 
 
+def look(hw):
+    """One believable reading. The controller is sometimes read in the middle of an update, and now and then it does not
+    answer in time."""
+    for left in range(4, -1, -1):
+        try:
+            x = hw.read()
+            if plausible(x):
+                return x
+        except OSError as e:
+            if not left or isinstance(e, NoModule):
+                raise
+        hw.sleep(0.5)
+    raise Stop("показания батареи не похожи на правду")
+
+
 def danger(x, charging):
     """A reason to stop everything, or None."""
     if x["temp"] > TEMP_MAX:
@@ -271,7 +320,11 @@ def describe(r):
             f" {volts(r['before'])}, в конце под нагрузкой {volts(r['end'])}"
             + (f"; сопротивление {' / '.join(f'{o:.2f}' for o in r['ohm'])} Ом" if r.get("ohm") else "")
             + f"; {r['temp']} °C"
-            + (f"; возвращался на зарядку {r['slips']} раз" if r.get("slips") else "")
+            + (
+                f"; возвращался на зарядку {r['slips']} {'раз' if r['slips'] == 1 else 'раза'}"
+                if r.get("slips")
+                else ""
+            )
         )
     if p == "charge":
         return (
@@ -314,7 +367,10 @@ class Danger(Stop):
 
 def open_samples(p):
     """Appends; a file written by an older version gets the new header (its lines are simply shorter)."""
+    # the window may ask for the battery before the very first cycle
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     if os.path.exists(p):
+        mend(p)
         with open(p) as f:
             if f.readline().rstrip("\n") != COLUMNS:
                 with open(p + ".new", "w") as g:
@@ -373,7 +429,6 @@ class Workout:
         os.makedirs(log, exist_ok=True)
         p = os.path.join(log, "samples.csv")
         self.samples = open_samples(p)
-        self.current = "auto"
         self.agreed = hw.now()
         self.n = 0
         self.part = None
@@ -405,16 +460,9 @@ class Workout:
 
     def set(self, m):
         self.hw.mode(m)
-        self.current = m
 
     def sample(self, phase, sync=False):
-        for _ in range(5):
-            x = self.hw.read()
-            if plausible(x):
-                break
-            self.hw.sleep(0.5)  # the controller is sometimes read in the middle of an update
-        else:
-            raise Stop("показания батареи не похожи на правду")
+        x = look(self.hw)
         self.samples.write(row(x, phase, self.n, self.clock()))
         self.show(x, phase)
         if sync:
@@ -466,13 +514,17 @@ class Workout:
         """Written to the disk around every forced discharge. If the laptop dies during one, the next boot knows and
         does not start the cycles by itself."""
         if self.want and os.path.exists(self.want):
-            put(self.want, json.dumps(dict(boot=boot_id(), discharging=discharging)), True)
+            put(self.want, json.dumps(dict(load(self.want), boot=boot_id(), discharging=discharging)), True)
 
     def mains(self):
         """Is the charger really there? A single reading can be wrong, so ask for ten seconds."""
-        for _ in range(20):
-            if self.hw.read()["ac"]:
-                return True
+        end = self.hw.now() + 10
+        while self.hw.now() < end:
+            try:
+                if self.hw.read()["ac"]:
+                    return True
+            except OSError:
+                pass  # no answer: ask again
             self.hw.sleep(0.5)
         return False
 
@@ -481,7 +533,7 @@ class Workout:
         self.planned = None
         self.curve = []
         base = self.sample("before", True)
-        os.sync()
+        flush()
         start = self.hw.now()
         mah = wh = 0.0
         last = loaded = None
@@ -739,13 +791,13 @@ class Workout:
     def last_words(self):
         """If the laptop died without the charger, samples.csv knows how long it had lasted."""
         try:
-            with open(os.path.join(self.dir, "phases.jsonl")) as f:
-                r = json.loads(f.readlines()[-1])
+            # it may have been told to wait for the user after a restart: that is a "stop" of its own
+            r = [r for r in records(os.path.join(self.dir, "phases.jsonl")) if r["phase"] != "stop"][-1]
             if r["phase"] != "unplugged" or r.get("interrupted"):
                 return
             with open(os.path.join(self.dir, "samples.csv"), "rb") as f:
                 f.seek(0, 2)
-                f.seek(max(0, f.tell() - 4000))
+                f.seek(max(0, f.tell() - 2000000))  # the window may have been open since
                 v = [l.split(",") for l in f.read().decode(errors="replace").split("\n")[1:]]
             v = [l for l in v if len(l) > 15 and l[1] == "unplugged"][-1]
             s = round(float(v[0]) - time.mktime(time.strptime(r["at"], "%Y-%m-%d %H:%M:%S")))
@@ -796,19 +848,23 @@ class Workout:
         longest_charge=4 * 3600,
         top_up=False,
         first=1,
+        begun=None,
     ):
         """Cycles until somebody stops it (or for the given number). Without the charger it waits; by itself it ends
-        only when something is wrong."""
+        only when something is wrong.
+        begun: the cycle the user has started with, if that was before a restart; the wanted number counts from it.
+        """
         self.best = self.stale = 0
         self.empty = False
         self.last_words()
         self.note(phase="start", settings=self.renew())
         self.say("Запуск. Циклы идут, пока их не остановят: battery-workout stop")
         n = first
+        begun = min(begun or first, first)
         fresh = True
         while True:
             goal = cycles or self.renew()["cycles"]
-            if goal and n >= first + goal:
+            if goal and n >= begun + goal:
                 self.n = n - 1
                 raise Stop("все циклы пройдены")
             try:
@@ -852,6 +908,14 @@ class Workout:
             self.hw.sleep(30)
 
 
+def flush(longest=20):
+    """Everything on the disk before the risky part. With a slow USB stick that can take minutes, and the watchdog would
+    end the cycles; so the rest is written in the background."""
+    t = threading.Thread(target=os.sync, daemon=True)
+    t.start()
+    t.join(longest)
+
+
 def ready():
     notify("READY=1")
 
@@ -873,13 +937,9 @@ def report(path=None):
     if not os.path.exists(p):
         print("Записей ещё нет")
         return
-    cyc = {}
-    run = 0
-    for r in map(json.loads, open(p)):
+    for r in records(p):
         if r["phase"] == "start":
-            run += 1
             print(f"\nЗапуск {r['at'][:16]}")
-            cyc = {}
         elif r["phase"] == "stop":
             print(f"Остановка {r['at'][:16]}: {r['why']}")
         elif r.get("interrupted"):
@@ -889,8 +949,6 @@ def report(path=None):
         elif r["phase"] == "unplugged":
             print(f"  {r['at'][11:16]} зарядку отключили")
         else:
-            cyc[r["phase"]] = r
-            d = cyc.get("discharge")
             if r["phase"] == "discharge":
                 print(
                     f"  Цикл {r['cycle']}: отдала {r['mah']:.0f} мА·ч ({r['wh']:.2f} Вт·ч) за"
@@ -913,24 +971,24 @@ def report(path=None):
 
 
 def next_cycle(path):
-    """Numbers go on after a pause: 1 + the discharges already finished (cycle 0 is a measurement of its own)."""
+    """Numbers go on after a pause: 1 + the discharges already finished (cycle 0 is a measurement of its own). None is given
+    twice, even if a record got lost."""
     try:
-        with open(path) as f:
-            return 1 + sum(
-                r["phase"] == "discharge" and r["cycle"] > 0 and not r.get("interrupted")
-                for r in map(json.loads, f)
-            )
+        done = [
+            r["cycle"]
+            for r in records(path)
+            if r["phase"] == "discharge" and r["cycle"] > 0 and not r.get("interrupted")
+        ]
     except OSError:
-        return 1
+        done = []
+    return 1 + max([len(done), *done])
 
 
 def wanted():
     """systemd asks this before every start of the service. At boot the answer is yes only if the cycles were running
     before and the laptop did not die during a discharge."""
-    try:
-        with open(WANT) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
+    d = load(WANT)
+    if not d:
         return False
     if d.get("boot") == boot_id():
         return True
@@ -939,7 +997,7 @@ def wanted():
     elif not settings()["resume"]:
         why = "ноутбук перезагрузили"
     else:
-        put(WANT, json.dumps(dict(boot=boot_id(), discharging=False)), True)
+        put(WANT, json.dumps(dict(d, boot=boot_id(), discharging=False)), True)
         return True
     os.remove(WANT)
     at = time.strftime("%F %T")
@@ -962,12 +1020,11 @@ def watch(hw):
     n = 0
     try:
         while n % 5 or not active():
-            x = hw.read()
-            if plausible(x):
-                if n % 5 == 0:
-                    f = f or open_samples(os.path.join(LOG, "samples.csv"))
-                    f.write(row(x, "idle", 0, time.strftime("%F %T")))
-                print(json.dumps({k: v for k, v in x.items() if k not in ("raw", "ctx")}), flush=True)
+            x = look(hw)
+            if n % 5 == 0:
+                f = f or open_samples(os.path.join(LOG, "samples.csv"))
+                f.write(row(x, "idle", 0, time.strftime("%F %T")))
+            print(json.dumps({k: v for k, v in x.items() if k not in ("raw", "ctx")}), flush=True)
             n += 1
             time.sleep(2)
     except BrokenPipeError:
@@ -979,9 +1036,11 @@ def change(pairs):
     d = settings()
     for p in pairs:
         k, _, v = p.partition("=")
-        lo, hi = SETTINGS.get(k, (0, 1, 0))[1:]
+        if k not in SETTINGS:
+            sys.exit(f"нет такой настройки: {k}. Есть {', '.join(SETTINGS)}")
+        lo, hi = SETTINGS[k][1:]
         if not v.isascii() or not v.isdigit() or not lo <= int(v) <= hi:
-            sys.exit(f"не подходит: {p}")
+            sys.exit(f"не подходит: {p}. Можно от {lo} до {hi}")
         d[k] = int(v)
     put(CONF, json.dumps(d, indent=1) + "\n")
 
@@ -991,7 +1050,11 @@ def switch(cmd):
     os.makedirs(os.path.dirname(WANT), exist_ok=True)
     was = active()
     if cmd == "start":
-        was or put(WANT, json.dumps(dict(boot=boot_id(), discharging=False)), True)
+        if not was:
+            for path, module in ((EC, "ec_sys"), (CALL, "acpi_call")):
+                reach(path, module).close()  # better said now than in the log, when the user has gone away
+            first = next_cycle(os.path.join(LOG, "phases.jsonl"))
+            put(WANT, json.dumps(dict(boot=boot_id(), discharging=False, first=first)), True)
         subprocess.run(["systemctl", "reset-failed", "battery-workout"], stderr=subprocess.DEVNULL)
     elif os.path.exists(WANT):
         os.remove(WANT)  # gone before the service ends: that is how it knows that the user has stopped it
@@ -1047,7 +1110,7 @@ def main():
         report()
         return
     if cmd == "log":
-        print(open(os.path.join(LOG, "log.txt")).read(), end="")
+        print(peek(os.path.join(LOG, "log.txt")) or "Записей ещё нет")
         return
     if cmd == "analyse":
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(LIB, "model.py"), LOG])
@@ -1080,7 +1143,7 @@ def main():
         print("обычный режим")
         return
     if cmd == "status":
-        x = hw.read()
+        x = look(hw)
         c = x["cells"]
         on = active()
         print(
@@ -1093,6 +1156,7 @@ def main():
     os.makedirs(RUN, exist_ok=True)
     w = Workout(
         hw,
+        LOG,
         state=os.path.join(RUN, "state.json") if cmd == "run" else None,
         want=WANT if cmd == "run" else None,
     )
@@ -1119,7 +1183,8 @@ def main():
             else {}
         )
         try:
-            w.run(n, top_up=True, first=next_cycle(os.path.join(LOG, "phases.jsonl")), **short)
+            first = next_cycle(os.path.join(LOG, "phases.jsonl"))
+            w.run(n, top_up=True, first=first, begun=load(WANT).get("first"), **short)
         except SystemExit:
             w.stopped(RESTART if os.path.exists(WANT) else "остановлено вручную")
             raise
@@ -1129,7 +1194,7 @@ def main():
                 w.cool_down()
         except Exception as e:
             w.want = None
-            w.stopped(f"ошибка программы: {e!r}")
+            w.stopped(str(e) if isinstance(e, NoModule) else f"ошибка программы: {e!r}")
             raise  # systemd starts it again a minute later, three times an hour at most
         finally:
             w.set("auto")
@@ -1139,4 +1204,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (NoModule, Stop) as e:
+        sys.exit(str(e))
