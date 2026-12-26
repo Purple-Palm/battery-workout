@@ -73,13 +73,21 @@ class Canvas:
         self.bg = [[BG] * w for _ in range(self.h)]
         self.bd = [[False] * w for _ in range(self.h)]
         self.hits = []
+        self.art = []
 
     def snap(self):
-        return [(a[:], b[:], c[:], d[:]) for a, b, c, d in zip(self.ch, self.fg, self.bg, self.bd)], self.hits[:]
+        return [(a[:], b[:], c[:], d[:]) for a, b, c, d in zip(self.ch, self.fg, self.bg, self.bd)], self.hits[:], [a[:] for a in self.art]
 
     def restore(self, k):
         self.ch, self.fg, self.bg, self.bd = ([r[i][:] for r in k[0]] for i in range(4))
         self.hits = k[1][:]
+        self.art = [a[:] for a in k[2]]
+
+    def paint(self, x, y, w, h, draw, key=None, fps=0):
+        """A smooth picture between the background and the letters of these cells: draw(painter, width, height, now), in real pixels. It
+        is painted again when `key` is another one than in the frame before. With `fps` it moves by itself, that many times a second,
+        while the letters stay as they are."""
+        self.art.append([x, y, w, h, draw, key, fps, 1.0])
 
     def put(self, x, y, text, fg=TEXT, bg=None, bold=False):
         """Without `bg` the text keeps whatever lies under it."""
@@ -165,6 +173,9 @@ class Canvas:
         for j in range(y0, self.h if y1 is None else y1):
             self.fg[j] = [lerp(BG, c, k) for c in self.fg[j]]
             self.bg[j] = [c if c is BG else lerp(BG, c, k) for c in self.bg[j]]
+        for a in self.art:
+            if y0 <= a[1] < (self.h if y1 is None else y1):
+                a[7] *= k
 
 
 # ── the parts of a screen ──

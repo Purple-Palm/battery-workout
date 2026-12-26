@@ -83,6 +83,7 @@ os.environ.update(
 sys.path.insert(0, ROOT + "/lib")
 sys.dont_write_bytecode = True
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtDBus import QDBusMessage
 from PyQt6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PyQt6.QtWidgets import QApplication
 import tray, window
@@ -195,6 +196,14 @@ if half == ["1"]:
     check("it says why the battery cannot be read", shown("Не загружен модуль ядра"), screen())
     leave()
     os.remove(d + "/broken")
+    t.desk.remember(verdict="few")
+    open(d + "/log/phases.jsonl", "a").write("\n")
+    t.refresh()
+    m = QDBusMessage.createSignal("/", window.NOTES, "ActionInvoked")
+    m.setArguments([t.desk.said, "default"])
+    t.desk.heard(m)
+    check("a click on the news about the battery leads to the charts", shown("СОСТОЯНИЕ БАТАРЕИ"), screen())
+    leave()
     show()
     check(
         "without cycles: a live reading, the charge of every cell and how long the laptop would last",

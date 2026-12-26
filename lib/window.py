@@ -98,16 +98,23 @@ class Brush:
             self.widths[k] = 0 if abs(v - self.w) < 0.01 else v - self.font.letterSpacing()
         return self.widths[k]
 
-    def row(self, q, x0, y0, ch, fg, bg, bd, lo, hi):
-        """Columns lo..hi of one row, whose left upper corner is at x0, y0."""
+    def row(self, q, x0, y0, ch, fg, bg, bd, lo, hi, art=()):
+        """Columns lo..hi of one row, whose left upper corner is at x0, y0. art: what the program has painted itself, as (picture, column,
+        first line of it in this row, how much of it is there); it lies on the plain background, below everything else."""
         W, H = self.w, self.h
-        x = lo
-        while x < hi:
-            e = x + 1
-            while e < hi and bg[e] == bg[x]:
-                e += 1
-            q.fillRect(x0 + x * W, y0, (e - x) * W, H, self.color(bg[x]))
-            x = e
+        for plain in (True, False) if art else (None,):
+            x = lo
+            while x < hi:
+                e = x + 1
+                while e < hi and bg[e] == bg[x]:
+                    e += 1
+                if plain is None or plain == (bg[x] == BG):
+                    q.fillRect(x0 + x * W, y0, (e - x) * W, H, self.color(bg[x]))
+                x = e
+            for px, at, top, k in art if plain else ():
+                q.setOpacity(k)
+                q.drawPixmap(x0 + at * W, y0, px, 0, top, px.width(), H)
+                q.setOpacity(1)
         x = lo
         while x < hi:
             s = ch[x]
@@ -257,6 +264,20 @@ class Brush:
                     rect(a, min(b0, b1), t, abs(b1 - b0))
 
 
+def painted(draw, w, h, now, px=None):
+    """What a program paints itself (Canvas.paint), as a picture; a mistake in it must not take the window down."""
+    px = px or QPixmap(w, h)
+    px.fill(Qt.GlobalColor.transparent)
+    q = QPainter(px)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    try:
+        draw(q, w, h, now)
+    except Exception:
+        traceback.print_exc()
+    q.end()
+    return px
+
+
 def picture(c, scale=2, margin=8):
     """A finished canvas as a picture (tests, the README)."""
     b = Brush(LETTERS * scale)
@@ -264,8 +285,10 @@ def picture(c, scale=2, margin=8):
     px = QPixmap(c.w * b.w + 2 * m, c.h * b.h + 2 * m)
     px.fill(QColor(*BG))
     q = QPainter(px)
+    art = [(painted(draw, w * b.w, h * b.h, time.time()), x, y, h, k) for x, y, w, h, draw, _, _, k in c.art]
     for y in range(c.h):
-        b.row(q, m, m + y * b.h, c.ch[y], c.fg[y], c.bg[y], c.bd[y], 0, c.w)
+        strips = [(p, x, (y - top) * b.h, k) for p, x, top, h, k in art if top <= y < top + h]
+        b.row(q, m, m + y * b.h, c.ch[y], c.fg[y], c.bg[y], c.bd[y], 0, c.w, strips)
     q.end()
     return px
 
@@ -300,7 +323,7 @@ class Window(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas = self.back = self.brush = None
-        self.rows = []
+        self.rows, self.art = [], {}
         self.button = None  # the one under the mouse
         self.grip = None  # where the title bar was taken hold of
         self.wheel = 0
@@ -310,7 +333,10 @@ class Window(QWidget):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.frame)
-        self.letters(desk.remember().get("letters", LETTERS))
+        self.motion = QTimer(self)
+        self.motion.timeout.connect(self.move_on)
+        size = desk.remember().get("letters")
+        self.letters(size if isinstance(size, int) else LETTERS)
 
     # ── size ──
     def letters(self, n):
@@ -321,8 +347,8 @@ class Window(QWidget):
 
     def place(self):
         """The size and, where the desktop allows it, the place of the last time."""
-        old = self.desk.remember().get("window")
-        if not (old and self.restoreGeometry(QByteArray.fromBase64(old.encode()))):
+        old = self.desk.remember().get("window")  # an older version of the program may have kept something else under that name
+        if not (isinstance(old, str) and self.restoreGeometry(QByteArray.fromBase64(old.encode()))):
             b, room = Brush(self.size_), QGuiApplication.primaryScreen().availableGeometry()
             self.resize(
                 min(USUAL[0] * b.w + 2 * MARGIN, round(room.width() * 0.96)), min(USUAL[1] * b.h + 2 * MARGIN, round(room.height() * 0.94))
@@ -336,7 +362,7 @@ class Window(QWidget):
         m = round(MARGIN * k)
         self.canvas = Canvas(max(1, (w - 2 * m) // b.w), max(1, (h - 2 * m) // b.h))
         self.x0, self.y0 = (w - self.canvas.w * b.w) // 2, m
-        self.rows = [None] * self.canvas.h
+        self.rows, self.art = [None] * self.canvas.h, {}
         self.back = QPixmap(w, h)
         self.back.fill(Qt.GlobalColor.transparent)
         q = QPainter(self.back)
@@ -374,6 +400,7 @@ class Window(QWidget):
 
     def hideEvent(self, e):
         self.timer.stop()
+        self.motion.stop()
         self.desk.remember(window=bytes(self.saveGeometry().toBase64()).decode())
         self.tell("shown", False)
 
@@ -400,6 +427,11 @@ class Window(QWidget):
             self.paint()
         fps = getattr(self.app, "fps", 8) if seen else 2
         self.timer.start(round(1000 / (fps if self.app.front else min(5, fps))))
+        fast = max((a["fps"] for a in self.art.values()), default=0) if seen and self.app.front else 0
+        if fast <= fps:
+            self.motion.stop()
+        elif not self.motion.isActive() or self.motion.interval() != 1000 // fast:
+            self.motion.start(1000 // fast)
         if getattr(self.app, "quit", False):
             self.app.quit = False
             self.close()
@@ -408,9 +440,17 @@ class Window(QWidget):
         """Only what differs from the frame before."""
         c, b, k = self.canvas, self.brush, self.devicePixelRatioF()
         q = None
+        before, self.art = self.art, {}
+        for x, y, w, h, draw, key, fps, part in c.art:
+            a = before.pop((x, y, w, h), None)
+            same = a and (a["key"], a["part"]) == (key, part) and not fps
+            px = a["px"] if same else painted(draw, w * b.w, h * b.h, time.time(), a and a["px"])
+            self.art[x, y, w, h] = dict(key=key, part=part, fps=fps, draw=draw, px=px, new=not same)
+        spots = [p for p, a in self.art.items() if a["new"]] + [*before]
         for y, now in enumerate(zip(c.ch, c.fg, c.bg, c.bd)):
             old = self.rows[y]
-            if now == old:
+            here = [(x, x + w) for x, top, w, h in spots if top <= y < top + h]
+            if now == old and not here:
                 continue
             lo, hi = 0, c.w
             if old:
@@ -419,14 +459,32 @@ class Window(QWidget):
                     if new != was:
                         lo = min(lo, next(i for i in range(c.w) if new[i] != was[i]))
                         hi = max(hi, next(i for i in range(c.w, 0, -1) if new[i - 1] != was[i - 1]))
+                lo, hi = max(0, min([lo] + [a for a, _ in here])), min(c.w, max([hi] + [a for _, a in here]))
             self.rows[y] = now
             q = q or QPainter(self.back)
             top = self.y0 + y * b.h
             q.setClipRect(self.x0 + lo * b.w, top, (hi - lo) * b.w, b.h)
-            b.row(q, self.x0, top, *now, lo, hi)
+            b.row(q, self.x0, top, *now, lo, hi, self.strips(y))
             self.update(int((self.x0 + lo * b.w) / k) - 1, int(top / k) - 1, int((hi - lo) * b.w / k) + 3, int(b.h / k) + 3)
         if q:
             q.end()
+
+    def strips(self, y):
+        """The part of every painted picture that belongs into this row."""
+        return [(a["px"], x, (y - top) * self.brush.h, a["part"]) for (x, top, w, h), a in self.art.items() if top <= y < top + h]
+
+    def move_on(self):
+        """Between two frames: only the pictures that move by themselves."""
+        b, k = self.brush, self.devicePixelRatioF()
+        q = QPainter(self.back)
+        for (x, y, w, h), a in self.art.items():
+            if a["fps"] and y + h <= len(self.rows) and None not in self.rows[y : y + h]:
+                painted(a["draw"], w * b.w, h * b.h, time.time(), a["px"])
+                q.setClipRect(self.x0 + x * b.w, self.y0 + y * b.h, w * b.w, h * b.h)
+                for j in range(y, y + h):
+                    b.row(q, self.x0, self.y0 + j * b.h, *self.rows[j], max(0, x), min(self.canvas.w, x + w), self.strips(j))
+                self.update(int((self.x0 + x * b.w) / k) - 1, int((self.y0 + y * b.h) / k) - 1, int(w * b.w / k) + 3, int(h * b.h / k) + 3)
+        q.end()
 
     def paintEvent(self, e):
         q, k, r = QPainter(self), self.devicePixelRatioF(), e.rect()
@@ -635,7 +693,7 @@ class Desk(QObject):
         self.command, self.stay = command, stay
         self.memory = os.path.expanduser(f"~/.local/state/{name}.json")
         self.window = None
-        self.said = 0  # the number of the last notification
+        self.said, self.wish = 0, ""  # the number of the last notification, and the key that shows what it is about
         q = QApplication.instance()
         q.setApplicationName(name)
         q.setApplicationDisplayName(title)
@@ -711,7 +769,7 @@ class Desk(QObject):
     def toggle(self):
         w = self.window
         if w and w.isVisible() and not w.isMinimized() and w.isActiveWindow():
-            w.press("hide")
+            w.hide()  # the icon has just been clicked, so there is a tray
         else:
             self.show()
 
@@ -732,8 +790,10 @@ class Desk(QObject):
         QTimer.singleShot(50, QApplication.instance().quit)
 
     # ── around the window ──
-    def say(self, title, text, button=""):
-        """A silent notification in place of the one before; with a button a click on it opens the window."""
+    def say(self, title, text, button="", key=""):
+        """A silent notification in place of the one before; with a button a click on it opens the window, and then the program
+        gets `key` as if it had been pressed: the way to the screen the notification is about."""
+        self.wish = key
         number = QDBusArgument()
         number.add(self.said, QMetaType.Type.UInt.value)
         buttons = QDBusArgument()
@@ -759,6 +819,7 @@ class Desk(QObject):
                 os.environ["XDG_ACTIVATION_TOKEN"] = what
             else:
                 self.show()
+                self.window.key(self.wish)
 
     def autostart(self, on):
         """The icon right after login, on every desktop that follows the XDG rules."""

@@ -37,8 +37,6 @@ class Tray:
         self.gauge = model.Gauge(model.cycles(self.rows))
         for p in model.recent(LOG, 6 * 3600, time.time()):
             self.gauge.feed(p[0], p[2], p[3:-2])
-        if isinstance(self.desk.remember().get("window"), list):  # as version 1 kept it
-            self.desk.remember(window=None)
         self.prefer(load_prefs())
         m = self.desk.menu
         m.addAction("Открыть", self.desk.show)
@@ -113,8 +111,9 @@ class Tray:
         QTimer.singleShot(1200, self.refresh)
 
     # ── what is worth a notification ──
-    def say(self, title, text):
-        self.desk.say(title, text, "Открыть")
+    def say(self, title, text, section=1):
+        """A click on it opens the window at this section."""
+        self.desk.say(title, text, "Открыть", str(section))
 
     def news(self, d, phase):
         first = self.stamp is None
@@ -146,7 +145,7 @@ class Tray:
         key, text, why = model.verdict(model.judge(model.cycles(self.rows)))
         if key != self.desk.remember().get("verdict"):
             if key in ("good", "level", "bad"):
-                tell(text, why)
+                tell(text, why, 2)  # the charts, where it is explained
             self.desk.remember(verdict=key)
 
 
